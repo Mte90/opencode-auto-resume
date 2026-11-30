@@ -2483,22 +2483,28 @@ export default define({
 		/** Shared quota guard: returns true if the session is rate-limited (caller should skip recovery). */
 		function quotaGuard(sid: string, w: SessionWatch, messages: unknown[]): boolean {
 			try {
-				const last = messages.length ? messages[messages.length - 1] : null
-				let qtype = ""
-				let qmsg = ""
-				if (last && msgRole(last) === "assistant") {
-					const qe = (last as { error?: unknown; info?: { error?: unknown } }).error ?? (last as { info?: { error?: unknown } }).info?.error
+				// A 429 can land on an `idle` record, not just an assistant one:
+				// check every record after the newest user message, so a genuine
+				// turn still resets the episode and old errors cannot re-arm it.
+				for (let i = messages.length - 1; i >= 0; i--) {
+					const m = messages[i] as { error?: unknown; info?: { error?: unknown } } | null | undefined
+					if (!m || typeof m !== "object") continue
+					if (msgRole(m) === "user") break
+					const qe = m.error ?? m.info?.error
+					if (!qe) continue
+					let qtype = ""
+					let qmsg = ""
 					if (typeof qe === "string") qmsg = qe
-					else if (qe && typeof qe === "object") {
+					else if (typeof qe === "object") {
 						qtype = String((qe as { name?: unknown; type?: unknown }).name ?? (qe as { type?: unknown }).type ?? "")
 						qmsg = String((qe as { message?: unknown }).message ?? "")
 					}
-					const qtxt = lastAssistantTextFrom(messages)
+					const qtxt = messageTextOf(m)
 					if (qtxt) qmsg = qmsg ? `${qmsg} ${qtxt}` : qtxt
-				}
-				if (isRateLimitError(qtype, qmsg)) {
-					handleRateLimitFailure(sid, w, qtype, qmsg)
-					return true
+					if (isRateLimitError(qtype, qmsg)) {
+						handleRateLimitFailure(sid, w, qtype, qmsg)
+						return true
+					}
 				}
 			} catch (e) {
 				dbg(`${short(sid)} quota guard failed: ${e instanceof Error ? e.message : String(e)}`)

@@ -19,12 +19,13 @@ function makeStream() {
   return s
 }
 
-async function setup(){
+async function setup(extra: unknown[] = []){
   const stream=makeStream()
   const capture=capturePluginLogs()
   const history: Record<string,unknown[]> = { [SID]: [
     { type:"user", id:"u1", time:{created:Date.now()-60000}, content:[{type:"text",text:"do the work"}] },
     { type:"assistant", id:"a1", time:{created:Date.now()-1000}, content:[] },
+    ...extra,
   ]}
   const ctx:any={
     app:{name:"opencode",version:"2.0.27",channel:"stable"},
@@ -39,6 +40,19 @@ async function setup(){
   await wait(60)
   return {cleanup,stream,history,capture}
 }
+
+describe("quota arm from errors on non-assistant records",()=>{
+  test("a 429 on an idle record after a genuine user message arms the ladder", async()=>{
+    const h=await setup([
+      { type:"idle", id:"idle429", time:{created:Date.now()-500},
+        error:{type:"provider.free-limit", message:"Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.", status:429} },
+    ])
+    await wait(150)
+    const log=h.capture.lines.join("\n")
+    expect(/rate limited \(provider\.free-limit\)|quota-armed sid=/.test(log)).toBe(true)
+    h.cleanup?.(); h.capture.stop()
+  })
+})
 
 describe("fix B: quota fail-loop stand-down",()=>{
   test("repeated rate-limit failures latch a stand-down", async()=>{
