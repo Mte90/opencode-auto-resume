@@ -7331,20 +7331,32 @@ export default define({
 		let running = true
 		const eventAbort = new AbortController()
 		const pump = async () => {
-			try {
-				const stream = ctx.event.subscribe({ signal: eventAbort.signal })
-				for await (const raw of stream) {
-					if (!running) return
-					const ev = raw as unknown as V2Event
-					if (!ev || typeof ev.type !== "string") continue
-					try {
-						handleEvent(ev)
-					} catch (e) {
-						dbg("handler error:", e instanceof Error ? e.message : String(e))
+			let backoffMs = 250
+			while (running) {
+				let sawEvent = false
+				try {
+					const stream = ctx.event.subscribe({ signal: eventAbort.signal })
+					for await (const raw of stream) {
+						if (!running) return
+						const ev = raw as unknown as V2Event
+						if (!ev || typeof ev.type !== "string") continue
+						sawEvent = true
+						try {
+							handleEvent(ev)
+						} catch (e) {
+							dbg("handler error:", e instanceof Error ? e.message : String(e))
+						}
 					}
+				} catch (e) {
+					if (!running) return
+					log("error", `event stream ended: ${e instanceof Error ? e.message : String(e)}`)
 				}
-			} catch (e) {
-				if (running) log("error", `event stream ended: ${e instanceof Error ? e.message : String(e)}`)
+				// A clean stream close is also a disconnect. Resubscribe unless the
+				// plugin was disposed; back off so a failing host cannot spin us.
+				if (!running) return
+				if (sawEvent) backoffMs = 250
+				await new Promise((resolve) => setTimeout(resolve, backoffMs))
+				backoffMs = Math.min(backoffMs * 2, 5000)
 			}
 		}
 		void pump()
