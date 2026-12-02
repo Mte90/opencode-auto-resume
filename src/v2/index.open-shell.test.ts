@@ -239,6 +239,14 @@ describe("v2: contract assertions on source", () => {
 		expect(body).toMatch(/openShellCount\(sid\) > 0\) continue/)
 	})
 
+	test("FIX: cleanup cannot delete a watch with an active retry counter", () => {
+		const start = SOURCE.indexOf("function cleanupIdleSessions")
+		expect(start).toBeGreaterThan(-1)
+		const end = SOURCE.indexOf("function ", start + 10)
+		const body = SOURCE.slice(start, end > start ? end : start + 2000)
+		expect(body).toMatch(/wDrop\?\.workRetries[\s\S]{0,40}>\s*0/)
+	})
+
 	test("FIX: every sessions.delete drops that session's shell entries", () => {
 		const deletes = [...SOURCE.matchAll(/^\s*sessions\.delete\(sid\)$/gm)]
 		expect(deletes.length).toBeGreaterThan(0)

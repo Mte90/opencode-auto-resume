@@ -2938,6 +2938,10 @@ export default define({
 				// therefore looks idle. Don't drop its watch state out from under
 				// a shell that is still running.
 				if (openShellCount(sid) > 0) continue
+				const wDrop = sessions.get(sid)
+				// A live retry counter is an unfinished nudge episode. Dropping the
+				// watch loses the ordinal; ensureWatch starts it blank at #1.
+				if ((wDrop?.workRetries ?? 0) > 0) continue
 				forgetShells(sid)
 				sessions.delete(sid)
 				cleaned++
