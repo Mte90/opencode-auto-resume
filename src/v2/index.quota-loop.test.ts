@@ -1,11 +1,7 @@
 import { describe, test, expect } from "bun:test"
 import plugin from "./index"
-import { capturePluginLogs } from "./test-utils"
+import { capturePluginLogs, waitForLogLine } from "./test-utils"
 
-// Fix B: repeated rate-limit failures with no user turn keep renewing the
-// cooldown ladder, so it never exhausts and the session is nudged forever.
-// A counter must latch a stand-down after a few such recoveries. The stand-down
-// is observable in the plugin log line "quota loop ... standing down".
 const SID = "ses_quota"
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -19,7 +15,7 @@ function makeStream() {
   return s
 }
 
-async function setup(extra: unknown[] = []){
+async function setup(extra: unknown[] = [], base?: unknown[]){
   const stream=makeStream()
   const capture=capturePluginLogs()
   const history: Record<string,unknown[]> = { [SID]: [
@@ -48,8 +44,38 @@ describe("quota arm from errors on non-assistant records",()=>{
         error:{type:"provider.free-limit", message:"Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.", status:429} },
     ])
     await wait(150)
+    expect(await waitForLogLine(h.capture,/rate limited \(provider\.free-limit\)|quota-armed sid=/)).toBe(true)
+    h.cleanup?.(); h.capture.stop()
+  })
+})
+
+describe("quota arm negative cases (PR60 scan boundaries)",()=>{
+  test("a 429 older than the last user message does not arm the ladder", async()=>{
+    const t=Date.now()
+    // The scan stops at the newest user message: an error record positioned
+    // before it is a finished episode and must never re-arm the ladder.
+    const h=await setup([],[
+      { type:"idle", id:"old429", time:{created:t-70000},
+        error:{type:"provider.free-limit", message:"Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.", status:429} },
+      { type:"user", id:"u1", time:{created:t-60000}, content:[{type:"text",text:"do the work"}] },
+      { type:"assistant", id:"a1", time:{created:t-1000}, content:[] },
+    ])
+    await wait(600)
     const log=h.capture.lines.join("\n")
-    expect(/rate limited \(provider\.free-limit\)|quota-armed sid=/.test(log)).toBe(true)
+    expect(/rate limited \(provider\.free-limit\)|quota-armed sid=/.test(log)).toBe(false)
+    h.cleanup?.(); h.capture.stop()
+  })
+  test("a non-rate-limit error on an idle record does not arm the ladder", async()=>{
+    const t=Date.now()
+    const h=await setup([],[
+      { type:"user", id:"u1", time:{created:t-60000}, content:[{type:"text",text:"do the work"}] },
+      { type:"assistant", id:"a1", time:{created:t-1000}, content:[] },
+      { type:"idle", id:"idle503", time:{created:t-500},
+        error:{type:"provider.unavailable", message:"service unavailable", status:503} },
+    ])
+    await wait(600)
+    const log=h.capture.lines.join("\n")
+    expect(/rate limited \(provider\.free-limit\)|quota-armed sid=/.test(log)).toBe(false)
     h.cleanup?.(); h.capture.stop()
   })
 })

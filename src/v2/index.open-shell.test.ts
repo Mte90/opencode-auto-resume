@@ -256,3 +256,83 @@ describe("v2: contract assertions on source", () => {
 		}
 	})
 })
+
+// ============================================================================
+// RELEASE — PR #62's retain side is covered above; this covers the release:
+// once a genuine user message resets the retry counter, idle cleanup drops
+// the watch again.
+// ============================================================================
+
+describe("v2: a watch with a live retry counter is released once a genuine user message resets it", () => {
+	test("workRetries > 0 is retained, then released after a genuine user message", async () => {
+		const capture = capturePluginLogs()
+		const stream = makeEventStream()
+		// Dynamic context: the first idle sees user message A (records it); the
+		// second idle sees user message B (newer), which drives the reset.
+		let userMsgID = "msg_u_a"
+		let userMsgAt = Date.now() - 30_000
+		const ctx: any = {
+			event: stream,
+			app: { name: "opencode", version: "2.0.27", channel: "stable" },
+			options: {
+				registryScope: LOG_SALT,
+				shareWatchState: true,
+				debug: true,
+				checkIntervalMs: 50,
+				toolTextCheckDelayMs: 0,
+			},
+			session: {
+				context: async () => [
+					oldUserTurn(),
+					assistantTurn("Understood, proceeding."),
+					{
+						type: "user",
+						id: userMsgID,
+						time: { created: userMsgAt },
+						content: [textPart("please continue")],
+					},
+				],
+				active: async () => ({}),
+				synthetic: async () => ({}),
+				prompt: async () => ({}),
+			},
+		}
+		const cleanup = await (plugin as any).setup(ctx)
+
+		// The registry is keyed by pid + scope; the shared sessions map lives there.
+		const reg = (globalThis as any)[`__auto_resume_singleton__:${process.pid}:${LOG_SALT}`]
+		const sessions = reg.sessions as Map<string, any>
+
+		// 1. Drive session.idle to create the watch and record user message A.
+		stream.push(ev("session.idle"))
+		await wait(200)
+
+		const w = sessions.get(SID)
+		if (!w) throw new Error("watch not found")
+
+		// 2. Set workRetries > 0 (the guard is active) and an old idle stamp.
+		w.workRetries = 1
+		w.status = "idle"
+		w.idleSince = Date.now() - 11 * 60_000
+		w.lastActivityAt = Date.now() - 11 * 60_000
+
+		// 3. A genuine user message arrives (driving the reset).
+		userMsgID = "msg_u_b"
+		userMsgAt = Date.now() - 1_000
+		stream.push(ev("session.idle"))
+		await wait(200)
+
+		// 4. Re-stamp the idle time and activity (markIdle/touch reset them to now).
+		w.idleSince = Date.now() - 11 * 60_000
+		w.lastActivityAt = Date.now() - 11 * 60_000
+
+		// 5. Let the fast watchdog run a cleanup sweep.
+		await wait(200)
+
+		;(cleanup as (() => void) | undefined)?.()
+		capture.stop()
+		const cleaned = capture.debug.find((l) => l.includes("cleaned 1 idle sessions"))
+		expect(cleaned, "cleanupIdleSessions debug line").toBeDefined()
+		expect(cleaned).toBe("[auto-resume:debug] cleaned 1 idle sessions, total=0")
+	})
+})

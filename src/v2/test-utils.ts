@@ -71,3 +71,35 @@ export function capturePluginLogs(): LogCapture {
 		},
 	}
 }
+
+/**
+ * Wait for a regex or string to appear in captured log lines.
+ *
+ * Polls every 25 ms until the pattern matches or budget expires.
+ * String needle uses includes(), RegExp uses test().
+ * Matches against capture.lines.join("\n").
+ */
+export async function waitForLogLine(capture: { lines: string[] }, needle: string | RegExp, budgetMs = 3000): Promise<boolean> {
+	const deadline = Date.now() + budgetMs
+	let log = capture.lines.join("\n")
+	while ((!(
+		typeof needle === "string" ? log.includes(needle) : needle.test(log)
+	)) && Date.now() < deadline) {
+		await new Promise((r) => setTimeout(r, 25))
+		log = capture.lines.join("\n")
+	}
+	return typeof needle === "string" ? log.includes(needle) : needle.test(log)
+}
+
+/**
+ * Wait for an arbitrary predicate to become true.
+ *
+ * Polls every 25 ms until the predicate returns true or budget expires.
+ */
+export async function waitFor(what: () => boolean, budgetMs = 3000): Promise<boolean> {
+	const deadline = Date.now() + budgetMs
+	while (!what() && Date.now() < deadline) {
+		await new Promise((r) => setTimeout(r, 25))
+	}
+	return what()
+}

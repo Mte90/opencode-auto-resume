@@ -1,6 +1,6 @@
 import { describe, test, expect } from "bun:test"
 import plugin from "./index"
-import { capturePluginLogs } from "./test-utils"
+import { capturePluginLogs, waitForLogLine } from "./test-utils"
 
 /**
  * auto-resume CONSUMES the `task_complete` tool; it does not own it.
@@ -173,7 +173,7 @@ describe("v2: auto-resume observes the task_complete tool", () => {
 		// nudges it. The first sweep also teaches the watch about the session's
 		// user message, which is what a live watch has already seen.
 		h.streamRef.push(ev("session.execution.started"))
-		await wait(700)
+		await waitForLogLine(h.capture, /watchdog started/, 700)
 		const nudgesBefore = h.injected.length
 		expect(nudgesBefore).toBeGreaterThan(0)
 		// The model declares the work done.

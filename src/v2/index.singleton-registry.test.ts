@@ -2,7 +2,7 @@ import { describe, test, expect } from "bun:test"
 import { readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import plugin from "./index"
-import { capturePluginLogs } from "./test-utils"
+import { capturePluginLogs, waitForLogLine } from "./test-utils"
 
 /** Unique per test FILE: bun runs every file in one process, so two files
  *  starting their counters at 0 derive the SAME tmpdir log path and read each
@@ -102,7 +102,7 @@ async function boot(instances: number): Promise<Boot> {
 	const afterSetup = (globalThis as any)[key]?.live
 
 	streams.forEach((s) => s.push(ev("session.execution.started")))
-	await wait(700)
+	await waitForLogLine(capture, /watchdog started/, 700)
 	const duringStall = (globalThis as any)[key]?.live
 	for (const c of cleanups) (c as (() => void) | undefined)?.()
 	capture.stop()

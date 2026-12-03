@@ -1,7 +1,7 @@
 import { describe, test, expect, setDefaultTimeout } from "bun:test"
 import { rmSync } from "node:fs"
 import plugin from "./index"
-import { capturePluginLogs } from "./test-utils"
+import { capturePluginLogs, waitForLogLine } from "./test-utils"
 
 /** Unique per test FILE: bun runs every file in one process, so two files
  *  starting their counters at 0 derive the SAME tmpdir log path and read each
@@ -148,18 +148,6 @@ async function teardown(h: any) {
 	h.capture.stop()
 }
 
-/**
- * Drive the session idle, then wait for the idle inspection's async chain.
- *
- * The nudge path is promise-chained — history read, then prompt build, then
- * inject — so the old fixed `wait(300)` raced it: under the suite's parallel
- * load it sometimes returned before the nudge landed and the test saw zero
- * nudges (2026-10-10, 1 run in 3). `expectNudge` polls for the outcome instead.
- *
- * The CONTROLs deliberately keep the short fixed wait: their assertion is that
- * NOTHING was sent, so waiting longer could only make them weaker, and a slow
- * idle inspection is not evidence of a nudge.
- */
 async function goIdle(h: any, expectNudge = false) {
 	for (const e of ["session.execution.started", "session.step.started", "session.step.ended", "session.idle"]) {
 		h.streamRef.push(ev(e, SID))
@@ -169,11 +157,7 @@ async function goIdle(h: any, expectNudge = false) {
 		await wait(300)
 		return
 	}
-	const deadline = Date.now() + POLL_MS
-	while (Date.now() < deadline) {
-		if (h.injected.some((i: any) => /never returned a result|Retry it now/.test(i.text ?? ""))) return
-		await wait(25)
-	}
+	await waitForLogLine(h.capture, /never returned a result|Retry it now/, POLL_MS)
 }
 
 const stuckNudges = (h: any) => h.injected.filter((i: any) => /never returned a result/.test(i.text ?? ""))
