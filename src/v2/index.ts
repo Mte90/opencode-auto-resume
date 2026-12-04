@@ -5631,7 +5631,9 @@ export default define({
 						const p = content[j]!
 						const t = (p.type as string) ?? ""
 						if (!(t === "tool_use" || t === "tool" || t === "tool_call" || t.startsWith("tool"))) continue
-						sigs.push(stableToolFingerprint((p.name as string) ?? "unknown", p.input ?? p.arguments ?? p.args))
+						// v2 stores tool arguments at state.input, not on the part.
+						// Name-only fingerprints made every grep/read look identical.
+						sigs.push(stableToolFingerprint((p.name as string) ?? "unknown", p.input ?? (p as { state?: { input?: unknown } }).state?.input ?? p.arguments ?? p.args))
 					}
 				}
 				if (sigs.length < 5) return false

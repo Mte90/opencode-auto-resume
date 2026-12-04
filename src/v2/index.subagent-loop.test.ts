@@ -230,6 +230,55 @@ describe("v2: subagent same-command loop", () => {
 		await teardown(h)
 	})
 
+	test("v2 tool parts with different state.input are not a loop (#63)", async () => {
+		process.env.OPENCODE_SERVER_PORT = "18245"
+		stubSessionList([{ id: SID }, { id: CHILD, parentID: SID }])
+		const now = Date.now()
+		const h = await setup({
+			[CHILD]: [
+				userMessage("go", now - 60_000),
+				toolMsg(
+					["import", "export", "function", "class", "return"].map((pattern) => ({
+						type: "tool",
+						name: "grep",
+						state: { status: "completed", input: { pattern, path: "README.md" } },
+					})),
+					now - 1_000,
+				),
+			],
+		})
+		await makeBusy(h, CHILD)
+		await wait(500)
+		expect(h.injected.filter((i: any) => i.sid === CHILD)).toHaveLength(0)
+		expect(h.interrupted).toHaveLength(0)
+		await teardown(h)
+	})
+
+	test("v2 tool parts with identical state.input still trigger the loop breaker (#63)", async () => {
+		process.env.OPENCODE_SERVER_PORT = "18246"
+		stubSessionList([{ id: SID }, { id: CHILD, parentID: SID }])
+		const now = Date.now()
+		const h = await setup({
+			[CHILD]: [
+				userMessage("go", now - 60_000),
+				toolMsg(
+					Array.from({ length: 5 }, () => ({
+						type: "tool",
+						name: "grep",
+						state: { status: "completed", input: { pattern: "import", path: "README.md" } },
+					})),
+					now - 1_000,
+				),
+			],
+		})
+		await makeBusy(h, CHILD)
+		const sent = await waitFor(() =>
+			h.injected.some((i: any) => i.sid === CHILD && i.text === SUBAGENT_LOOP_RECOVERY_PROMPT),
+		)
+		expect(sent).toBe(true)
+		await teardown(h)
+	})
+
 	test("invalid tool calls with unparseable args count as identical (real-world loop)", async () => {
 		process.env.OPENCODE_SERVER_PORT = "18244"
 		stubSessionList([{ id: SID }, { id: CHILD, parentID: SID }])
