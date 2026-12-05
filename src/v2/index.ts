@@ -6869,9 +6869,6 @@ export default define({
 								// this fallback path caused false drops when ownRung
 								// was misclassified mid-episode.
 								w.emptyIdleNudged = false
-								if (ctx.storage?.remove) {
-									ctx.storage.remove(`${COUNTER_STATE_PREFIX}${sid}`).catch(() => {})
-								}
 							}
 							// Drop the durable arm with the in-memory one. This delete is
 							// what lets restore skip the history read: no record means the
