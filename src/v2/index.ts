@@ -3513,7 +3513,24 @@ export default define({
 					// orphan-abort path already reads history for exactly this
 					// reason.
 					const history = await loadMessages(sid)
-					noteInboundUserMessage(sid, w, history)
+					// Snapshot the durable counter record before the inbound check:
+					// that check can reset workRetries and overwrite the record,
+					// which would hide the ordinal this claim needs.
+					let recAt = 0
+					let recRetries = 0
+					if (ctx.storage?.get) {
+						try {
+							const rec = (await ctx.storage.get(`${COUNTER_STATE_PREFIX}${sid}`)) as
+								| { at?: unknown; workRetries?: unknown }
+								| null
+								| undefined
+							recAt = typeof rec?.at === "number" ? rec.at : 0
+							recRetries = typeof rec?.workRetries === "number" ? rec.workRetries : 0
+						} catch {
+							/* best effort: never block a nudge on storage */
+						}
+					}
+					const resetAt = noteInboundUserMessage(sid, w, history)
 					// A genuine user message newer than the arm means the user took
 					// over during the backoff wait — park this recovery, do not fire
 					// into their turn. Own prompts never advance lastGenuineUserAt,
@@ -3580,6 +3597,16 @@ export default define({
 					// await, so two rungs scheduled in the same pass carry distinct
 					// prospective counts (+1 each) instead of both reading the same
 					// stale w.workRetries; the commit below only ever moves forward.
+					// Adopt the snapshot when it is higher than memory and newer
+					// than the episode boundary: this call's reset timestamp when
+					// the inbound check just reset, else the newest user message
+					// time. A record from the previous episode predates a reset
+					// and is rejected.
+					const recThreshold = resetAt ?? w.lastGenuineUserAt
+					if (recAt > recThreshold && recRetries > w.workRetries) {
+						dbg(`${short(sid)} counters reconciled from durable record: ${w.workRetries} -> ${recRetries}`)
+						w.workRetries = recRetries
+					}
 					rungFloor = w.workRetries
 					const prospectiveRetries = w.workRetries + 1
 					w.workRetries = prospectiveRetries
@@ -4403,7 +4430,7 @@ export default define({
 			}
 		}
 
-		function noteInboundUserMessage(sid: string, w: SessionWatch, messages: unknown[]): void {
+		function noteInboundUserMessage(sid: string, w: SessionWatch, messages: unknown[]): number | undefined {
 			rememberOwnPrompts(w, messages)
 			let latest: { id?: string; at?: number; text?: string; description?: unknown } | null = null
 			for (let i = messages.length - 1; i >= 0; i--) {
@@ -4423,11 +4450,11 @@ export default define({
 				latest = { id: typeof m.id === "string" ? m.id : undefined, at: m.time?.created ?? m.info?.time?.created, text, description: m.description }
 				break
 			}
-			if (!latest) return
+			if (!latest) return undefined
 			const isNew = latest.id
 				? latest.id !== w.lastUserMessageID
 				: typeof latest.at === "number" && latest.at > w.lastUserMessageSeenAt
-			if (!isNew) return
+			if (!isNew) return undefined
 			w.lastUserMessageID = latest.id
 			if (typeof latest.at === "number") w.lastUserMessageSeenAt = latest.at
 			// Our own injections travel the visible channel as real user messages.
@@ -4443,7 +4470,14 @@ export default define({
 			const ownByText = typeof latest.text === "string" && latest.text.length > 0 && w.ownPromptTexts.includes(latest.text)
 			// The prompt body itself says who wrote it. This survives a plugin
 			// reload, where the in-memory own-prompt record starts empty.
-			const ownByShape = looksLikeOwnPrompt(latest.text)
+			// History joins can prepend a newline to the body; the shape and
+			// exact-text checks must not depend on it.
+			const ownTextTrimmed = typeof latest.text === "string" ? latest.text.trimStart() : undefined
+			const ownByTextTrim =
+				ownTextTrimmed !== undefined &&
+				ownTextTrimmed.length > 0 &&
+				(w.ownPromptTexts.includes(ownTextTrimmed) || w.ownPromptTexts.some((t) => t.trimStart() === ownTextTrimmed))
+			const ownByShape = looksLikeOwnPrompt(ownTextTrimmed ?? latest.text)
 			// Synthetic injections carry a durable `auto-resume:` description but
 			// their body is redacted / not a known shape (done-claim details).
 			const ownByDesc = typeof latest.description === "string" && latest.description.startsWith("auto-resume:")
@@ -4459,9 +4493,9 @@ export default define({
 			// there is no readable body (content null projection) AND the message
 			// arrived on our inject clock.
 			const ownByTimeOnly = ownByTime && !(typeof latest.text === "string" && latest.text.length > 0)
-			if (ownByText || ownByShape || ownByDesc || ownByTimeOnly) {
+			if (ownByText || ownByTextTrim || ownByShape || ownByDesc || ownByTimeOnly) {
 				dbg(`${short(sid)} newest user message is our own prompt — not re-arming budgets`)
-				return
+				return undefined
 			}
 			if (isSyntheticInterrupt(latest.text)) {
 				if (w.userCancelled) {
@@ -4577,6 +4611,11 @@ export default define({
 			if (ctx.storage?.remove) {
 				ctx.storage.remove(`${COUNTER_STATE_PREFIX}${sid}`).catch(() => {})
 			}
+			// Also overwrite the record with the reset values: `remove` is
+			// optional and its failure is swallowed, so a host without a
+			// working remove kept the previous episode's high record and a
+			// reload restored retry #N into the new episode.
+			void syncCounters(sid, w)
 			// And it re-opens a stood-down session: the stall gaveUp latch
 			// clears on genuine user takeovers, never on transitions.
 			w.gaveUp = false
@@ -4591,6 +4630,21 @@ export default define({
 			// user message re-suggest the same stale errors (2026-10-04: one
 			// bash suggestion per message, long after the model moved to shell).
 			// New error parts still count fresh toward the threshold.
+			return w.lastGenuineUserAt
+		}
+
+		/** Read history and run the inbound-message arbiter, best effort. Used
+		 * where the context is about to be replaced (compaction) or may hide a
+		 * message (reload), so the episode counters stay in step with the
+		 * transcript. Never throws: the caller's event handling must not fail. */
+		function noteHistoryBestEffort(sid: string, w: SessionWatch): void {
+			void (async () => {
+				try {
+					noteInboundUserMessage(sid, w, await loadMessages(sid))
+				} catch {
+					/* best effort */
+				}
+			})()
 		}
 
 		/** Registered tool names, cached briefly — the registry only changes when a
@@ -7040,6 +7094,11 @@ export default define({
 						w.compactionStartedAt = Date.now()
 						log("info", `${short(sid)} compaction started — auto-resume recovery suspended until it ends`)
 					}
+					// Compaction replaces older conversation with a summary, so a
+					// user message that arrived just before it disappears from
+					// session.context() and the episode reset would never run.
+					// Read now, while pre-compaction history is still the context.
+					noteHistoryBestEffort(sid, w)
 					touch(sid)
 					return
 				}
@@ -7053,6 +7112,7 @@ export default define({
 						w.compactionStartedAt = null
 						log("info", `${short(sid)} compaction ${ev.type.endsWith("failed") ? "failed" : "ended"} — guard cleared`)
 					}
+					noteHistoryBestEffort(sid, w)
 					touch(sid)
 					return
 				}
