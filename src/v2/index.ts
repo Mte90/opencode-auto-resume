@@ -257,6 +257,11 @@ interface SessionWatch {
 	 * stretch 1/3 forever. Past the max the session stands down. */
 	lifetimeContinues: number
 	lastRetryAt: number
+	/** Dedup key for idle-level quota classification (drain-level provider
+	 * failure surfaced as session.idle outcome="failed" + error). One
+	 * handleRateLimitFailure per distinct failed event; cleared on a genuine
+	 * user message. See session.idle scanner. */
+	lastQuotaScannedKey?: string
 	/** Newest `session.retry.scheduled` for this session: the provider is
 	 * retrying this turn itself, so a stall that follows within
 	 * PROVIDER_RETRY_GRACE_MS is a transport fault, not model unresponsiveness. */
@@ -2545,9 +2550,18 @@ export default define({
 				serveQuotaRung(sid, w, n, ladder)
 				return
 			}
-			// Already armed and cooldown not elapsed — skip re-arming to prevent
-			// duplicate quota-armed log entries and duplicate syncQuotaState calls.
+			// Cooldown still running. If a rung was already served, awaitingQuotaRetry
+			// is false: a fresh 429 must re-arm the watchdog gate so the NEXT rung
+			// fires when this cooldown ends. Without this the ladder stalls at the
+			// served rung forever (Wrong ringtone 2026-11-30: rung 2 -> silence).
+			// While an arm is already pending, keep the early return to avoid
+			// duplicate notices and syncQuotaState calls.
 			if (w.rateLimitedAt > 0 && now - w.rateLimitedAt < ladder[n]) {
+				if (!w.awaitingQuotaRetry) {
+					w.awaitingQuotaRetry = true
+					void syncQuotaState(sid, w)
+					log("info", `${short(sid)} rate-limit re-armed after served rung — next attempt ${n + 1}/${ladder.length}`)
+				}
 				return
 			}
 			if (w.rateLimitedAt === 0) w.rateLimitedAt = now
@@ -4594,6 +4608,8 @@ export default define({
 			// The user owns the turn now: a retry scheduled before their message
 			// no longer describes what a stall after it means.
 			w.providerRetryAt = 0
+			// Allow a fresh idle quota scan on the next idle of this new episode.
+			w.lastQuotaScannedKey = undefined
 			// A genuine user message also closes any refire episode: the next
 			// stall starts back at the base fuse.
 			w.episodeRefires = 0
@@ -6990,6 +7006,45 @@ export default define({
 					if (selfAbortActive(w)) {
 						dbg(`${short(sid)} idle after plugin-initiated abort — skipping targeted recovery`)
 						return
+					}
+					// SAFE FIX A (auto-resume-only): a drain-level provider failure
+					// is surfaced as session.idle with outcome="failed" + error
+					// (e.g. error.type="provider.free-limit", message "Free usage
+					// limit reached…", status 429, response body FreeUsageLimitError),
+					// NOT as session.step.failed / session.execution.failed. The
+					// quota classifier would never see it. Read the idle event's own
+					// payload; if it is a *rate-limit* failure, arm the existing
+					// quota ladder (handleRateLimitFailure) and do NOT fall through
+					// to stall recovery, which would retry into a banned model.
+					// Aborts are NOT quota (isAbortError first); never-retry text
+					// excluded; paused/self-abort already handled above.
+					if (!isPaused(sid) && !w.aborting) {
+						const idleData = (ev as { data?: unknown })?.data as Record<string, unknown> | undefined
+						const idleFailed =
+							idleData?.outcome === "failed" ||
+							idleData?.outcome === "error" ||
+							(idleData?.error !== undefined && idleData?.error !== null)
+						if (idleFailed) {
+							const err = (idleData?.error && typeof idleData.error === "object" ? idleData.error : idleData) as Record<string, unknown>
+							const errType = String(err?.type ?? err?.name ?? idleData?.errorType ?? "")
+							const errMsg = String(
+								err?.message ??
+									(err?.data && typeof err.data === "object" ? (err.data as Record<string, unknown>).message : undefined) ??
+									(err?.response && typeof err.response === "object"
+										? ((err.response as Record<string, unknown>).body ?? (err.response as Record<string, unknown>).message)
+										: undefined) ??
+									err?.detail ??
+									""
+							)
+							if (!isAbortError(errType, errMsg) && !NEVER_RETRY_RE.test(errMsg) && isRateLimitError(errType, errMsg)) {
+								const key = `idle:${errType}:${errMsg.slice(0, 160)}`
+								if (w.lastQuotaScannedKey !== key) {
+									w.lastQuotaScannedKey = key
+									handleRateLimitFailure(sid, w, errType, errMsg)
+								}
+								return
+							}
+						}
 					}
 					// Arm the orphan watch. A subagent going idle is only interesting because
 					// of what it leaves behind: when the busy count drops from more than one

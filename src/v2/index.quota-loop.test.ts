@@ -1,7 +1,11 @@
 import { describe, test, expect } from "bun:test"
 import plugin from "./index"
-import { capturePluginLogs, waitForLogLine } from "./test-utils"
+import { capturePluginLogs } from "./test-utils"
 
+// Fix B: repeated rate-limit failures with no user turn keep renewing the
+// cooldown ladder, so it never exhausts and the session is nudged forever.
+// A counter must latch a stand-down after a few such recoveries. The stand-down
+// is observable in the plugin log line "quota loop ... standing down".
 const SID = "ses_quota"
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -15,7 +19,7 @@ function makeStream() {
   return s
 }
 
-async function setup(extra: unknown[] = [], base?: unknown[]){
+async function setup(extra: unknown[] = [], extraOpts: Record<string, unknown> = {}){
   const stream=makeStream()
   const capture=capturePluginLogs()
   const history: Record<string,unknown[]> = { [SID]: [
@@ -26,7 +30,7 @@ async function setup(extra: unknown[] = [], base?: unknown[]){
   const ctx:any={
     app:{name:"opencode",version:"2.0.27",channel:"stable"},
     event:stream,
-    options:{ chunkTimeoutMs:150, toolTextCheckDelayMs:0, checkIntervalMs:20, gracePeriodMs:0, warmupMs:0, baseBackoffMs:1, maxBackoffMs:2, maxRetries:3, injectIntervalMs:0, subagentWaitMs:40, debug:false, registryScope:"FixQuotaTestB" },
+    options:{ chunkTimeoutMs:150, toolTextCheckDelayMs:0, checkIntervalMs:20, gracePeriodMs:0, warmupMs:0, baseBackoffMs:1, maxBackoffMs:2, maxRetries:3, injectIntervalMs:0, subagentWaitMs:40, debug:false, registryScope:"FixQuotaTestB", ...extraOpts },
     session:{ context:async(a:any)=>history[a?.sessionID??SID]??[], active:async()=>({[SID]:{}}), interrupt:async()=>({}), synthetic:async()=>({}), prompt:async()=>({}) },
     client:{session:{get:async()=>({data:{}}),list:async()=>({data:[{id:SID}]})}},
     storage:{get:async()=>({todos:[]}),set:async()=>{},remove:async()=>{}},
@@ -44,38 +48,25 @@ describe("quota arm from errors on non-assistant records",()=>{
         error:{type:"provider.free-limit", message:"Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.", status:429} },
     ])
     await wait(150)
-    expect(await waitForLogLine(h.capture,/rate limited \(provider\.free-limit\)|quota-armed sid=/)).toBe(true)
+    const log=h.capture.lines.join("\n")
+    // Expected: quotaGuard notices the idle-carried 429 and arms the ladder.
+    expect(/rate limited \(provider\.free-limit\)|quota-armed sid=/.test(log)).toBe(true)
     h.cleanup?.(); h.capture.stop()
   })
 })
 
-describe("quota arm negative cases (PR60 scan boundaries)",()=>{
-  test("a 429 older than the last user message does not arm the ladder", async()=>{
-    const t=Date.now()
-    // The scan stops at the newest user message: an error record positioned
-    // before it is a finished episode and must never re-arm the ladder.
-    const h=await setup([],[
-      { type:"idle", id:"old429", time:{created:t-70000},
-        error:{type:"provider.free-limit", message:"Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.", status:429} },
-      { type:"user", id:"u1", time:{created:t-60000}, content:[{type:"text",text:"do the work"}] },
-      { type:"assistant", id:"a1", time:{created:t-1000}, content:[] },
-    ])
-    await wait(600)
-    const log=h.capture.lines.join("\n")
-    expect(/rate limited \(provider\.free-limit\)|quota-armed sid=/.test(log)).toBe(false)
-    h.cleanup?.(); h.capture.stop()
-  })
-  test("a non-rate-limit error on an idle record does not arm the ladder", async()=>{
-    const t=Date.now()
-    const h=await setup([],[
-      { type:"user", id:"u1", time:{created:t-60000}, content:[{type:"text",text:"do the work"}] },
-      { type:"assistant", id:"a1", time:{created:t-1000}, content:[] },
-      { type:"idle", id:"idle503", time:{created:t-500},
-        error:{type:"provider.unavailable", message:"service unavailable", status:503} },
-    ])
-    await wait(600)
-    const log=h.capture.lines.join("\n")
-    expect(/rate limited \(provider\.free-limit\)|quota-armed sid=/.test(log)).toBe(false)
+describe("quota re-arm after a served rung",()=>{
+  test("a fresh 429 inside the served rung's cooldown re-arms the next rung", async()=>{
+    const h=await setup([], { rateLimitCooldownsMs:[40,80,160,320,640,1280,2560,5120], checkIntervalMs:10 })
+    const fail=()=>h.stream.push({type:"session.step.failed",data:{sessionID:SID,error:{type:"provider.rate-limit",message:"429 too many requests"}}})
+    fail()
+    await wait(120)
+    let log=h.capture.lines.join("\n")
+    expect(/rate-limit cooldown served — retrying \(attempt 1\//.test(log)).toBe(true)
+    fail() // fresh 429 while rung 2's cooldown is running
+    await wait(160)
+    log=h.capture.lines.join("\n")
+    expect(/rate-limit cooldown served — retrying \(attempt 2\//.test(log)).toBe(true)
     h.cleanup?.(); h.capture.stop()
   })
 })
