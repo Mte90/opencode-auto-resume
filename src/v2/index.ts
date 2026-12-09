@@ -2956,6 +2956,10 @@ export default define({
 				// A live retry counter is an unfinished nudge episode. Dropping the
 				// watch loses the ordinal; ensureWatch starts it blank at #1.
 				if ((wDrop?.workRetries ?? 0) > 0) continue
+				// An armed claim timer increments this watch when it fires;
+				// dropping it now orphans the claim (the timer re-resolve
+				// also guards this; cleanup must not create the orphan).
+				if (wDrop?.recoverTimer) continue
 				forgetShells(sid)
 				sessions.delete(sid)
 				cleaned++
@@ -3360,6 +3364,9 @@ export default define({
 		 * plain continue with backoff -> more attempts -> abort+resume escalation.
 		 */
 		async function recover(sid: string, reason: string): Promise<void> {
+			// A superseded instance must not arm new timers: its backoff
+			// callbacks outlive dispose and claim on orphaned watches.
+			if (!running) return
 			const w = ensureWatch(sid)
 			if (isPaused(sid)) {
 				dbg(`${short(sid)} paused — skipping recover (${reason})`)
@@ -3513,6 +3520,15 @@ export default define({
 				// backoff outlives its own dispose (which is exactly how twin
 				// identical prods landed milliseconds apart).
 				if (!running) return
+				// The watch may have been dropped and replaced during the
+				// backoff delay (idle cleanup, revert, reload adoption).
+				// Claiming on the captured orphan increments a dead object
+				// while the live watch stays at 0, repeating retry #1.
+				// Park this timer and re-detect against the live watch.
+				if (sessions.get(sid) !== w) {
+					void recover(sid, reason)
+					return
+				}
 				try {
 					// Skip only if the session genuinely turned healthy again
 					// (a normal completion clears pendingRecoveryArmed) or the

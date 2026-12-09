@@ -38,7 +38,7 @@ async function waitFor(what: () => boolean, budgetMs = 3000): Promise<boolean> {
 	return what()
 }
 
-async function setup(historyRef: { current: any[] }, storage?: any): Promise<any> {
+async function setup(historyRef: { current: any[] }, storage?: any, extraOpts: Record<string, unknown> = {}): Promise<any> {
 	const injected: Array<{ text?: string }> = []
 	const stream = makeEventStream()
 	const capture = capturePluginLogs()
@@ -58,6 +58,7 @@ async function setup(historyRef: { current: any[] }, storage?: any): Promise<any
 			injectIntervalMs: 0,
 			shareWatchState: false,
 			debug: true,
+			...extraOpts,
 		},
 		session: {
 			context: async () => historyRef.current,
@@ -107,6 +108,31 @@ describe("I2 retry ordinal across a worked nudge", () => {
 			await waitFor(() => h.injected.length >= 2)
 			const retries = h.injected.map((i) => retryOf(i.text)).filter((n) => n !== null)
 			expect(retries.length).toBeGreaterThanOrEqual(2)
+			expect(retries[1]).toBe(2)
+		} finally {
+			h.cleanup?.(); h.capture.stop()
+		}
+	})
+
+	test("watch replaced during backoff: next claim continues on the live watch", async () => {
+		const historyRef = { current: [] as any[] }
+		const h = await setup(historyRef, undefined, { baseBackoffMs: 300, maxBackoffMs: 300 })
+		try {
+			h.streamRef.push(ev("session.execution.started", SID))
+			await wait(10)
+			h.streamRef.push(ev("session.step.failed", SID, FAIL))
+			await wait(30)
+			// Watch dropped and recreated while the claim timer is pending
+			// (idle cleanup / revert in production, wid-proven 2026-12-08).
+			h.streamRef.push(ev("session.deleted", SID))
+			await wait(10)
+			h.streamRef.push(ev("session.execution.started", SID))
+			await waitFor(() => h.injected.some((i) => retryOf(i.text) !== null))
+			h.streamRef.push(ev("session.execution.started", SID))
+			await wait(10)
+			h.streamRef.push(ev("session.step.failed", SID, FAIL))
+			await waitFor(() => h.injected.map((i) => retryOf(i.text)).filter((n) => n !== null).length >= 2)
+			const retries = h.injected.map((i) => retryOf(i.text)).filter((n) => n !== null)
 			expect(retries[1]).toBe(2)
 		} finally {
 			h.cleanup?.(); h.capture.stop()
