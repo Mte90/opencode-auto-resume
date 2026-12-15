@@ -132,6 +132,10 @@ describe("v2: silent tool completions defeat the exact-duplicate skip", () => {
 		// died after one shot; post-fix the completion counts as progress.
 		// Fired at 100ms: late enough to land mid-ladder (first prod ~60ms),
 		// early enough to beat the lifetime-cap burn (~230ms at 20ms ticks).
+		// The 900ms window is part of the test's contract, not a fragile
+		// wait: the assertions are scoped to the first ladder cycle, and a
+		// longer window admits later-rung prods with different text (the
+		// control test showed a second injection between 900ms and 5s).
 		const { injected } = await setup(
 			[{ at: 100, event: ev("session.tool.success", { tool: "read", id: "c1" }) }],
 			900,
@@ -142,7 +146,8 @@ describe("v2: silent tool completions defeat the exact-duplicate skip", () => {
 
 	test("CONTROL: no intervening work stays suppressed", async () => {
 		// Nothing happens between attempts: identical text, zero progress —
-		// exactly one prod, as before.
+		// exactly one prod, as before. Window stays 900ms with the positive
+		// test: both are scoped to the first ladder cycle.
 		const { injected } = await setup([], 900)
 		expect(injected).toHaveLength(1)
 		expect(injected[0].text).toBe("go")

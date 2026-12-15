@@ -1,6 +1,6 @@
 import { describe, test, expect } from "bun:test"
 import plugin from "./index"
-import { capturePluginLogs } from "./test-utils"
+import { capturePluginLogs, waitFor } from "./test-utils"
 
 const LOG_SALT = "IndexOrphanTest"
 
@@ -475,9 +475,18 @@ describe("v2: a dead subagent is woken before the parent is killed", () => {
 		await makeBusy(h, SID)
 		await wait(20)
 		await childGoesBusyThenIdle(h)
-		await wait(700)
+		// Poll for the nudge instead of a fixed 700ms window: under full-suite
+		// load the wake prompt can land late and a fixed window lets the parent
+		// abort fire first, failing the CONTROL for the wrong reason.
+		const nudgedNow = () => h.injected.filter((i: any) => i.sid === CHILD && /stalled or timed out/.test(i.text ?? ""))
+		await waitFor(() => nudgedNow().length >= 1, 3000)
+		// The claim is the ORDER, not "never abort": in this harness the child never
+		// comes back, so per design the parent abort lands one subagentWaitMs AFTER
+		// the nudge (pinned by the "child that stays dead" test below). What this
+		// CONTROL pins is that the abort has not landed WITH or BEFORE the wake —
+		// anchored on the nudge itself, so no fixed-window race.
 		expect(h.interrupted).toHaveLength(0)
-		const nudged = h.injected.filter((i: any) => i.sid === CHILD && /stalled or timed out/.test(i.text ?? ""))
+		const nudged = nudgedNow()
 		expect(nudged).toHaveLength(1)
 		// And only once, however many ticks pass.
 		await wait(400)

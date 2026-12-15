@@ -244,8 +244,21 @@ describe("v2: refire backoff across one episode", () => {
 		// one rung of silence. A fixed 1200ms assumed the watchdog always got
 		// scheduled promptly; under 79-file suite contention it does not, and
 		// the line simply had not been written yet (failed 2026-10-11).
+		// Keep feeding successes while polling, not one shot: under full-suite
+		// load the pump can lag seconds behind a single push (2026-12-15: one
+		// success at +60ms was never counted before the ladder burned its
+		// lifetime cap ~10s later). A success every 300ms guarantees the first
+		// judgment after the pump catches up sees succeededSinceProd > 0,
+		// whichever subscription or queue it lands on.
 		const readLogs = () => h.capture.lines.join("\n")
-		await waitFor(() => /restarting the stall ladder/.test(readLogs()), 10_000)
+		let lastPush = Date.now()
+		await waitFor(() => {
+			if (Date.now() - lastPush >= 300) {
+				push(h, "session.tool.success", SID)
+				lastPush = Date.now()
+			}
+			return /restarting the stall ladder/.test(readLogs())
+		}, 10_000)
 		const logs = readLogs()
 		h.capture.stop()
 		await teardown(h)

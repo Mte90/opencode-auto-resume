@@ -1,6 +1,6 @@
 import { describe, test, expect } from "bun:test"
 import plugin from "./index"
-import { capturePluginLogs } from "./test-utils"
+import { capturePluginLogs, waitFor } from "./test-utils"
 
 /** Unique per test FILE: bun runs every file in one process, so two files
  *  starting their counters at 0 derive the SAME tmpdir log path and read each
@@ -123,7 +123,6 @@ async function driveStall(h: any) {
 	h.streamRef.push(ev("session.execution.started", SID))
 	await wait(10)
 	h.streamRef.push(ev("session.step.started", SID))
-	await wait(900)
 }
 
 describe("v2: wedged sends time out instead of stacking", () => {
@@ -131,10 +130,12 @@ describe("v2: wedged sends time out instead of stacking", () => {
 		const h = await setup(() => new Promise(() => {}))
 		const started = Date.now()
 		await driveStall(h)
-		const elapsed = Date.now() - started
 		// Prompt wedged forever: must fall back to synthetic promptly
-		// (sendTimeoutMs 300 + slack), never hang the recovery.
+		// (sendTimeoutMs 300 + slack), never hang the recovery. Poll instead of
+		// a fixed window: under full-suite load a fixed 900ms can starve.
+		await waitFor(() => h.sends.some((s: any) => s.channel === "synthetic"), 2500)
 		expect(h.sends.filter((s: any) => s.channel === "synthetic")).toHaveLength(1)
+		const elapsed = Date.now() - started
 		expect(elapsed).toBeLessThan(3000)
 		await teardown(h)
 	})
@@ -144,6 +145,10 @@ describe("v2: wedged sends time out instead of stacking", () => {
 			await wait(150)
 		})
 		await driveStall(h)
+		// Anchor on the positive observable (the real prompt landing), then a
+		// short grace window: the synthetic fallback must never fire afterwards.
+		await waitFor(() => h.sends.some((s: any) => s.channel === "prompt"), 2500)
+		await wait(400)
 		expect(h.sends.filter((s: any) => s.channel === "prompt")).toHaveLength(1)
 		expect(h.sends.filter((s: any) => s.channel === "synthetic")).toHaveLength(0)
 		await teardown(h)

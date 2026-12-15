@@ -1,6 +1,6 @@
 import { describe, test, expect } from "bun:test"
 import plugin from "./index"
-import { capturePluginLogs } from "./test-utils"
+import { capturePluginLogs, waitFor } from "./test-utils"
 
 /**
  * Negative assertions for the quota fail-loop stand-down (fix B, PR #57).
@@ -103,7 +103,12 @@ describe("quota fail-loop stand-down behavior", () => {
 			h.stream.push(rateLimitFailure(h.sid))
 			await wait(60)
 		}
-		await wait(200)
+		// Poll, don't sleep: under full-suite load the event pump can lag
+		// seconds behind the pushes, and a fixed 200ms read the log before
+		// all five failures were counted (2026-12-15 full-suite run: one
+		// failure processed, latch never reached). The latch line is the
+		// observable that all five landed.
+		await waitFor(() => h.capture.lines.join("\n").includes("quota loop ("), 10_000)
 		const logBefore = h.capture.lines.join("\n")
 		expect(logBefore).toContain("quota loop (")
 		// Rung 0 armed once on the first failure; the skipped re-arm branch
@@ -114,7 +119,10 @@ describe("quota fail-loop stand-down behavior", () => {
 			h.stream.push(rateLimitFailure(h.sid))
 			await wait(60)
 		}
-		await wait(200)
+		// Post-latch failures log nothing observable, so this stays a fixed
+		// wait — sized for a starved pump (the phase-1 poll above proves the
+		// pump is live and processing) rather than the old 200ms.
+		await wait(1000)
 		const logAfter = h.capture.lines.join("\n")
 		await h.cleanup()
 		h.capture.stop()

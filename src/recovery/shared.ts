@@ -135,6 +135,8 @@ export const DONE_CLAIM_PATTERNS = [
     /\bfinished\s+(?:the\s+)?(?:task|work|implementation)/im,
     /\b(?:all|everything)\s+(?:is\s+)?(?:complete|done|finished)/im,
     /\bnothing\s+(?:else\s+)?(?:left|remaining|to do)/im,
+    // "fully closed" terminal shape (incident: "THE BATCH IS FULLY CLOSED.")
+    /^(?:the\s+)?(?:batch|work|task|job)\s+(?:is\s+)?fully\s+closed[.!]*$/im,
 ]
 
 // ---- Recovery prompts ----
@@ -308,4 +310,45 @@ export function isOpenTodo(t: Todo): boolean {
 export function getOpenTodos(todos: Todo[]): Todo[] {
     if (!Array.isArray(todos)) return []
     return todos.filter(isOpenTodo)
+}
+// ---- Plugin options extraction ----
+/**
+ * Extract plugin options from the parsed global config.
+ * 
+ * Searches for the plugin entry by package name in BOTH:
+ *  1. `plugins[]` plural array: { package: string, options?: Record<string, unknown> }
+ *  2. `plugin` singular object: shape varies per src/dispatch.ts (e.g. { options: {...} })
+ * 
+ * Plural entry wins on conflict. Returns {} when nothing matches.
+ * Pure function, no fs access.
+ */
+export function pluginOptionsFromConfig(raw: unknown, pluginId: string): Record<string, unknown> {
+	if (typeof raw !== "object" || raw === null) return {}
+	const root = raw as Record<string, unknown>
+	
+	// Plural key: plugins[]
+	const plugins = root.plugins
+	if (Array.isArray(plugins)) {
+		for (const entry of plugins) {
+			if (typeof entry === "object" && entry !== null) {
+				const entryAs = entry as { package?: string; options?: unknown }
+				if (entryAs.package === pluginId && entryAs.options !== undefined) {
+					if (typeof entryAs.options === "object" && entryAs.options !== null) {
+						return entryAs.options as Record<string, unknown>
+					}
+				}
+			}
+		}
+	}
+	
+	// Singular key: plugin (shape from v1 dispatch.ts)
+	const plugin = root.plugin
+	if (typeof plugin === "object" && plugin !== null) {
+		const pluginAs = plugin as { options?: unknown }
+		if (pluginAs.options !== undefined && typeof pluginAs.options === "object" && pluginAs.options !== null) {
+			return pluginAs.options as Record<string, unknown>
+		}
+	}
+	
+	return {}
 }
