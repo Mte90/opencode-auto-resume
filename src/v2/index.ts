@@ -2940,14 +2940,26 @@ export default define({
 				dbg(`${short(sid)} duplicate continue suppressed — identical prod already in session log`)
 				return false
 			}
+			// Zero the progress counters BEFORE the send, not after. The send
+			// awaits yield to the event loop, and a tool success the pump counts
+			// during that window is work that happened AFTER this prod started —
+			// zeroing after the send erased it, so the next stall judgment saw no
+			// progress and the ladder climbed to the lifetime cap on a session
+			// that had produced work. On a failed send nothing was prodded, so
+			// the credit is restored untouched.
+			const preSendCompleted = w.completedSinceProd
+			const preSendSucceeded = w.succeededSinceProd
+			w.completedSinceProd = 0
+			w.succeededSinceProd = 0
 			const sent = await notifyAndPrompt(sid, text, notification, true, forceSynthetic)
 			if (sent) {
 				w.lastProdText = text
-				w.completedSinceProd = 0
-				w.succeededSinceProd = 0
 				w.prodAssistantSnapshot = w.lastAssistantText
 				w.ownPromptTexts.push(text)
 				if (w.ownPromptTexts.length > 10) w.ownPromptTexts.shift()
+			} else {
+				w.completedSinceProd = preSendCompleted
+				w.succeededSinceProd = preSendSucceeded
 			}
 			return sent
 		}

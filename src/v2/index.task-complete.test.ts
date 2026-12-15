@@ -193,7 +193,7 @@ describe("v2: task_complete is offered to the model", () => {
 		const h = await setup({})
 		expect(h.tool).not.toBeNull()
 		expect(h.tool!.name).toBe("task_complete")
-		expect(h.tool!.description).toContain("Signal that all work is complete")
+		expect(h.tool!.description).toContain("Signal that the entire task list is finished")
 		// v1's `args: {}`: the signal is the call, not a payload.
 		expect(h.tool!.input).toMatchObject({ type: "object", properties: {} })
 		await teardown(h)
