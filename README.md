@@ -33,7 +33,7 @@ With options:
 
 ### opencode 2.x
 
-Requires opencode 2.0.5+. Add to your `opencode.json` — note the **plural `plugins` key** and the object form. On 2.x hosts, plugin options reach the plugin only via the plural `plugins[].options` key: if the config uses the singular `plugin` key, the plugin loads but its options silently stay at defaults. As a safety net, the v2 build now falls back to reading both the `plugins` and `plugin` keys from `~/.config/opencode/opencode.json` (or `opencode.jsonc`) when it receives no options, so an options block under either key still applies:
+Requires opencode 2.0.5+. Add to your `opencode.json` — note the **plural `plugins` key** and the object form:
 
 ```jsonc
 {
