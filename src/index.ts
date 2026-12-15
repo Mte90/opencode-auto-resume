@@ -1900,7 +1900,9 @@ export const AutoResumePlugin: Plugin = async (ctx, options) => {
                             continue
                         }
                         
-                        if (containsDoneClaimPattern(text, doneClaimPatterns)) {
+                        if (
+                            containsDoneClaimPattern(text, doneClaimPatterns)
+                        ) {
                             // Path A: ready-to-continue + done-claim detected
                             const todos = w.todos || []
                             const hasOpenTodos = todos.some(isOpenTodo)
@@ -1944,8 +1946,10 @@ export const AutoResumePlugin: Plugin = async (ctx, options) => {
                     }
                     
                     // Also trigger on done-claim patterns even without "ready to continue" text
-                    // This catches cases where model says "task completed" but doesn't use 🎉 or tool_call
-                    if (!bestCandidate && containsDoneClaimPattern(text, doneClaimPatterns)) {
+                    if (
+                        !bestCandidate &&
+                        containsDoneClaimPattern(text, doneClaimPatterns)
+                    ) {
                         const todos = w.todos || []
                         const hasOpenTodos = todos.some(isOpenTodo)
                         
@@ -3305,7 +3309,7 @@ export const AutoResumePlugin: Plugin = async (ctx, options) => {
     // -----------------------------------------------------------------------
 
     const taskCompleteTool = tool({
-        description: "Signal that all work is complete and stop automatic continuation prompts. Call this ONLY after finishing everything requested. Call exactly once per completed round of work — repeat calls with no new user message in between are rejected.",
+        description: "Signal that the entire task list is finished — every todo completed, not just one task — and stop automatic continuation prompts. Call exactly once per completed round of work; repeat calls with no new user message in between are rejected. Calling it with open todos is rejected and shows the remaining list.",
         args: {},
         execute: async (_args, ctx) => {
             const w = sessions.get(ctx.sessionID)
