@@ -14,16 +14,15 @@ const SID = "ses_todo"
 /**
  * The todo list as the plugin under test reads it.
  *
- * auto-resume does not own a todo list — it reads one. In v2 the real store is the
- * SESSION MESSAGE LOG: every `todowrite` call is persisted as a tool part whose
+ * auto-resume does not own a todo list — it reads one. In v2 the store is the
+ * session message log: every `todowrite` call is persisted as a tool part whose
  * input carries the whole list, so the newest completed call IS the current list.
- * The v1-shaped `todos/<sessionID>` storage key is kept as a last-resort fallback
- * (nothing in v2 writes it, so it always misses).
- *
- * The `replay` harness therefore takes both: `todos` populates the storage
- * fallback, `messages` supplies the message log. Left undefined, `messages`
- * resolves to an empty page so the storage cases keep testing storage — which is
- * the point, because the fallback must stay alive.
+ * Every completed todowrite is captured from the tool-success event and written
+ * through to the plugin's own `todos/<sessionID>` storage key; a present record
+ * is authoritative (including an empty one — the board was cleared), and it is
+ * the only source in service mode. A MISSING record (null, as real storage
+ * answers on absence) means this plugin never captured for the session, and
+ * only then is the log read as the secondary source.
  *
  * Three things are under test:
  *
@@ -172,7 +171,10 @@ async function replay(
 		ctx.storage = {
 			get: async (key: string) => {
 				storageReads.push(key)
-				return { todos: todos ?? [], updatedAt: Date.now() }
+				// Absence is modeled exactly as real storage answers: null. A
+				// record with an empty list means the board was cleared, and is
+				// authoritative — not a miss.
+				return todos === undefined ? null : { todos, updatedAt: Date.now() }
 			},
 			// Present so that "the plugin never writes here" is an assertion the
 			// harness can actually make, rather than an assumption.
@@ -392,21 +394,22 @@ describe("v2: the todo list is read from the session message log", () => {
 	const NEWEST = [{ content: "newest open item", status: "pending", priority: "high" }]
 	const OLDER = [{ content: "older open item", status: "pending", priority: "low" }]
 
-	test("CONTROL: a todowrite in the log is enough, with the storage key left empty", async () => {
-		// The bug this group exists for. A storage-only reader finds an empty key,
+	test("CONTROL: a todowrite in the log is enough, with the storage key absent", async () => {
+		// The bug this group exists for. A storage-only reader finds no record,
 		// concludes "no todos", and fires a false done-claim nudge on a session with
 		// work still listed — which is how /todo printed [0/0] beside 14 todos.
 		const { injected, logs, storageReads } = await replay(
 			[{ text: CELEBRATED }],
-			[],
+			undefined,
 			{},
 			{},
 			[msg([part(OPEN, Date.now())])],
 		)
 		expect(injected).toHaveLength(1)
 		expect(injected[0].text).toContain("Write the migration guide")
-		// Not read at all: the log answered, so the dead key is never consulted.
-		expect(storageReads).not.toContain(`todos/${SID}`)
+		// Consulted first and missed (no record yet — e.g. todos written before
+		// this plugin version existed); the log then answers as the secondary source.
+		expect(storageReads).toContain(`todos/${SID}`)
 		expect(logs.some((l) => l.includes("todos via ctx.client.session.message.list"))).toBe(true)
 	})
 
@@ -417,7 +420,7 @@ describe("v2: the todo list is read from the session message log", () => {
 		const now = Date.now()
 		const { injected } = await replay(
 			[{ text: CELEBRATED }],
-			[],
+			undefined,
 			{},
 			{},
 			// Newest first, exactly as the endpoint orders it.
@@ -434,7 +437,7 @@ describe("v2: the todo list is read from the session message log", () => {
 		// becomes "everything is done".
 		const { injected, logs } = await replay(
 			[{ text: CELEBRATED }],
-			[],
+			undefined,
 			{},
 			{},
 			[
@@ -457,7 +460,7 @@ describe("v2: the todo list is read from the session message log", () => {
 		for (const bad of [{ todos: "nope" }, { todos: [null, 7] }, {}]) {
 			const { injected } = await replay(
 				[{ text: CELEBRATED }],
-				[],
+				undefined,
 				{},
 				{},
 				[msg([rawPart(bad, Date.now())])],
