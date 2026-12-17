@@ -3789,32 +3789,73 @@ export default define({
 		 * any failure - every caller treats "no list" as "cannot conclude", never as
 		 * "nothing is open".
 		 */
+		/**
+		 * Item filter shared by every cache source: drop malformed entries
+		 * rather than trusting the shape of a stored record.
+		 */
+		function toTodoItems(items: unknown[]): Todo[] {
+			return items.filter(
+				(t): t is Todo =>
+					!!t && typeof t === "object" && typeof (t as Todo).content === "string" &&
+					typeof (t as Todo).status === "string",
+			)
+		}
+		/**
+		 * Persist the authoritative list under the plugin's own storage
+		 * namespace. This record is what makes the todo read
+		 * transport-independent: in service mode neither the client nor any
+		 * HTTP candidate exists, so a self-written record is the only source
+		 * that survives a plugin reload — see readTodos.
+		 */
+		function writeThroughTodos(sid: string, todos: Todo[]): void {
+			if (!ctx.storage?.set) return
+			ctx.storage
+				.set(`todos/${sid}`, { todos, updatedAt: Date.now() })
+				.catch((e: unknown) => dbg(`${short(sid)} todo cache write failed:`, e instanceof Error ? e.message : String(e)))
+		}
+		/**
+		 * Drop the persisted record after a rewind (revert) or session
+		 * deletion: the cached list may describe work that no longer exists.
+		 * The next todowrite capture rewrites it.
+		 */
+		function clearStoredTodos(sid: string): void {
+			if (!ctx.storage?.remove) return
+			ctx.storage.remove(`todos/${sid}`).catch(() => {})
+		}
 		async function readTodos(sid: string): Promise<Todo[]> {
 			const w = ensureWatch(sid)
 			const now = Date.now()
 			if (w.todosFetchedAt && now - w.todosFetchedAt < TODO_CACHE_TTL_MS) return w.todos
+			// 1. The self-written cache: a present record is authoritative (an
+			// empty list means the model cleared the board), and it is the only
+			// source that works in service mode, where neither the client nor
+			// any HTTP candidate exists. An absent record means this plugin
+			// never captured for the session — only then pay for the transport
+			// reads below.
+			if (ctx.storage) {
+				try {
+					const raw = await ctx.storage.get(`todos/${sid}`)
+					const record = raw as { todos?: unknown } | null | undefined
+					if (record && Array.isArray(record.todos)) {
+						w.todos = toTodoItems(record.todos)
+						w.todosFetchedAt = now
+						return w.todos
+					}
+				} catch (e) {
+					dbg(`${short(sid)} todo read failed:`, e instanceof Error ? e.message : String(e))
+				}
+			}
+			// 2. Transport reads as a secondary source. A hit is also written
+			// through, so one successful log read keeps serving even after the
+			// transport degrades.
 			const fromMessages = await todosFromMessageSources(sid)
 			if (fromMessages) {
-			w.todos = fromMessages
-			w.todosFetchedAt = now
-			return w.todos
+				w.todos = fromMessages
+				w.todosFetchedAt = now
+				writeThroughTodos(sid, fromMessages)
+				return fromMessages
 			}
-			if (!ctx.storage) return w.todos
-			try {
-			const raw = await ctx.storage.get(`todos/${sid}`)
-			const record = raw as { todos?: unknown; updatedAt?: unknown } | null | undefined
-			const list = Array.isArray(record?.todos) ? record.todos : []
-			w.todos = list.filter(
-			(t): t is Todo =>
-			!!t && typeof t === "object" && typeof (t as Todo).content === "string" &&
-			typeof (t as Todo).status === "string",
-			)
-			w.todosFetchedAt = now
 			return w.todos
-			} catch (e) {
-			dbg(`${short(sid)} todo read failed:`, e instanceof Error ? e.message : String(e))
-			return w.todos
-			}
 		}
 		/**
 		 * Try every plausible source of a session's messages, in order, returning the
@@ -7211,6 +7252,7 @@ export default define({
 					if (!sid) return
 					forgetShells(sid)
 					sessions.delete(sid)
+					clearStoredTodos(sid)
 					return
 				}
 				// --- reverts ---
@@ -7238,10 +7280,13 @@ export default define({
 				case "session.revert.committed": {
 					const sid = sidOf(ev)
 					if (!sid) return
-					// Deleting the watch also invalidates the todo cache: the next readTodos
-					// re-ensures a fresh record and reads the (truncated) log again.
+					// Deleting the watch invalidates the in-memory cache, and the
+					// persisted copy must go too: after a rewind the stored list can
+					// describe work that no longer exists. The next todowrite
+					// capture rewrites it.
 					forgetShells(sid)
 					sessions.delete(sid)
+					clearStoredTodos(sid)
 					return
 				}
 
@@ -7435,17 +7480,20 @@ export default define({
 							if (typeof oldest === "string") w.inflightTools.delete(oldest)
 						}
 						// --- Todo-cache write: a completed todowrite carries the full
-						// updated list in metadata.todos. normalizeTodoList takes the
-						// { todos } wrapper, not a raw array; an empty list normalizes
-						// to undefined and the next read falls back like any cache miss.
-						// Stays inside this block: toolName is captured above, before
-						// the inflight delete.
+						// updated list in metadata.todos. Any array — including an
+						// empty one, i.e. the model cleared the board — is
+						// authoritative and written through to storage, the only
+						// restart-surviving source in service mode. Stays inside
+						// this block: toolName is captured above, before the
+						// inflight delete.
 						if (toolName === "todowrite" && typeof ev.data?.metadata === "object" && ev.data.metadata !== null) {
 							const todos = (ev.data.metadata as { todos?: unknown }).todos
-							const normalized = normalizeTodoList({ todos })
-							if (normalized) {
-								w.todos = normalized
+							if (Array.isArray(todos)) {
+								const list = normalizeTodoList({ todos }) ?? []
+								w.todos = list
 								w.todosFetchedAt = Date.now()
+								writeThroughTodos(sid, list)
+								dbg(`${short(sid)} todo cache captured from todowrite event (${list.length})`)
 							}
 						}
 					}

@@ -72,6 +72,8 @@ type Turn = {
 	waitFor?: string
 	/** Poll until this many injections have landed before finishing. */
 	waitForInjected?: number
+	/** Sleep before this turn's events — lets an in-memory TTL expire. */
+	settleMs?: number
 }
 
 async function replay(args: {
@@ -79,12 +81,15 @@ async function replay(args: {
 	turns: Turn[]
 	/** Todo list the plugin storage mock serves for the session. */
 	todos: unknown[]
-}): Promise<{ injected: string[] }> {
-	const { sid, turns, todos } = args
+	/** "service" simulates opencode serve --service: no client at all, storage starts empty and records plugin writes. */
+	mode?: "service"
+}): Promise<{ injected: string[]; store: Map<string, unknown> }> {
+	const { sid, turns, todos, mode } = args
 	const stream = makeEventStream()
 	const capture = capturePluginLogs()
 	const history: any[] = []
 	const injected: string[] = []
+	const store = new Map<string, unknown>()
 
 	const ctx: any = {
 		app: { name: "opencode", version: "2.0.27", channel: "stable" },
@@ -104,23 +109,35 @@ async function replay(args: {
 			synthetic: async (a: any) => (injected.push(a?.text ?? ""), {}),
 			prompt: async (a: any) => (injected.push(a?.text ?? ""), {}),
 		},
-		client: {
+		storage: (mode === "service"
+			? {
+					get: async (key: string) => store.get(key) ?? null,
+					set: async (key: string, value: unknown) => {
+						store.set(key, value)
+					},
+					remove: async (key: string) => {
+						store.delete(key)
+					},
+				}
+			: {
+					get: async (key: string) => {
+						if (key.startsWith("todos/")) {
+							return { todos }
+						}
+						return { todos: [] }
+					},
+					set: async () => {},
+					remove: async () => {},
+				}),
+		tool: { transform: async () => ({ dispose() {} }), list: async () => [] },
+	}
+	if (mode !== "service") {
+		ctx.client = {
 			session: {
 				get: async () => ({ data: {} }),
 				list: async () => ({ data: [] }),
 			},
-		},
-		storage: {
-			get: async (key: string) => {
-				if (key.startsWith("todos/")) {
-					return { todos }
-				}
-				return { todos: [] }
-			},
-			set: async () => {},
-			remove: async () => {},
-		},
-		tool: { transform: async () => ({ dispose() {} }), list: async () => [] },
+		}
 	}
 
 	let cleanup: (() => void) | undefined
@@ -131,6 +148,7 @@ async function replay(args: {
 			history.push(assistantMessage(sid, turn.text, Date.now() - 30_000))
 		}
 		for (const turn of turns) {
+			if (turn.settleMs) await wait(turn.settleMs)
 			for (const p of turn.pre ?? []) {
 				stream.push(ev(sid, p.type, p.data ?? {}))
 				await wait(10)
@@ -161,7 +179,7 @@ async function replay(args: {
 				}
 			}
 		}
-		return { injected }
+		return { injected, store }
 	} finally {
 		cleanup?.()
 		capture.stop()
@@ -237,5 +255,62 @@ describe("todo cache via event pump", () => {
 		})
 		expect(injected[0]).toContain("from-storage")
 		expect(injected[0]).not.toContain("from-event")
+	})
+})
+
+// Service mode: `opencode serve --service` gives the plugin neither a client
+// nor any HTTP candidate (no port env vars, no --port flag), so the only
+// restart-surviving source is the record the plugin writes itself from
+// todowrite events.
+describe("todo cache in service mode", () => {
+	const TODOS = [{ content: "field-marker", status: "pending" }]
+
+	test("todowrite capture writes through to plugin storage and feeds the trigger", async () => {
+		const sid = "ses_todoCache_service_write-" + Date.now()
+		const { injected, store } = await replay({
+			sid,
+			mode: "service",
+			turns: [{ text: "working on it", pre: todowritePair("call_1", TODOS), waitFor: FIRE_1 }],
+			todos: [],
+		})
+		expect(injected[0]).toContain("field-marker")
+		const record = store.get(`todos/${sid}`) as { todos?: Array<{ content?: string }> } | undefined
+		expect(record?.todos?.map((t) => t.content)).toContain("field-marker")
+	})
+
+	test("after the in-memory TTL the self-written cache still feeds the trigger", async () => {
+		const sid = "ses_todoCache_service_ttl-" + Date.now()
+		const { injected, store } = await replay({
+			sid,
+			mode: "service",
+			turns: [
+				{ text: "working on it", pre: todowritePair("call_1", TODOS), waitFor: FIRE_1 },
+				// The in-memory cache TTL is 3000ms; settle past it so the second
+				// inspection can only be fed by the persisted record.
+				{ text: "still working", settleMs: 3500, waitForInjected: 2 },
+			],
+			todos: [],
+		})
+		expect(injected[0]).toContain("field-marker")
+		expect(injected[1]).toContain("field-marker")
+		const record = store.get(`todos/${sid}`) as { todos?: unknown[] } | undefined
+		expect(Array.isArray(record?.todos)).toBe(true)
+	})
+
+	test("an empty todowrite capture clears the trigger input", async () => {
+		const sid = "ses_todoCache_service_empty-" + Date.now()
+		const { injected, store } = await replay({
+			sid,
+			mode: "service",
+			turns: [
+				{ text: "working on it", pre: todowritePair("call_1", TODOS), waitFor: FIRE_1 },
+				{ text: "board cleared", pre: todowritePair("call_2", []) },
+			],
+			todos: [],
+		})
+		const record = store.get(`todos/${sid}`) as { todos?: unknown[] } | undefined
+		expect(Array.isArray(record?.todos)).toBe(true)
+		expect((record?.todos ?? []).length).toBe(0)
+		expect(injected.some((t) => t.includes("field-marker") && t !== injected[0])).toBe(false)
 	})
 })
