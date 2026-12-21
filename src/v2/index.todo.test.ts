@@ -303,10 +303,13 @@ describe("v2: the todo list, read from the tool that owns it", () => {
 		// anywhere else is not. A future feature reaching for someone else's
 		// storage namespace fails here rather than silently mutating state it
 		// does not own. (2026-10-26: resume-counters/ is the plugin's second
-		// owned namespace — the persistent recovery counters.)
+		// owned namespace — the persistent recovery counters. 2026-12-21:
+		// event-surface/ is the third — the payload-shape instrumentation.)
 		const { storageWrites } = await replay([{ text: CELEBRATED }], OPEN)
 		for (const key of storageWrites) {
-			expect(key.startsWith("resume-quota/") || key.startsWith("resume-counters/")).toBe(true)
+			expect(
+				key.startsWith("resume-quota/") || key.startsWith("resume-counters/") || key.startsWith("event-surface/"),
+			).toBe(true)
 		}
 	})
 

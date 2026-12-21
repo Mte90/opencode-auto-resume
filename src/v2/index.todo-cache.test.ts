@@ -314,3 +314,172 @@ describe("todo cache in service mode", () => {
 		expect(injected.some((t) => t.includes("field-marker") && t !== injected[0])).toBe(false)
 	})
 })
+
+// Real host payload shapes (v2.x server stream, per the host's own reducer
+// fixtures): `session.tool.input.started` carries {sessionID, assistantMessageID,
+// callID, name} and `session.tool.input.delta` carries {sessionID,
+// assistantMessageID, callID, delta}, whose deltas concatenate into the tool's
+// input JSON. On this host generation the success event carries NO todo list —
+// the list arrives as the streamed input.
+describe("todo capture from streamed tool input", () => {
+	const streamedTodowrite = (callId: string, todos: unknown[]) => {
+		const input = JSON.stringify({ todos })
+		return [
+			{ type: "session.tool.called", data: { id: callId, tool: "todowrite" } },
+			{
+				type: "session.tool.input.started",
+				data: { assistantMessageID: "msg_a", callID: callId, name: "todowrite" },
+			},
+			{ type: "session.tool.input.delta", data: { assistantMessageID: "msg_a", callID: callId, delta: input.slice(0, 25) } },
+			{ type: "session.tool.input.delta", data: { assistantMessageID: "msg_a", callID: callId, delta: input.slice(25) } },
+			{ type: "session.tool.success", data: { id: callId } },
+		]
+	}
+
+	test("service mode: streamed todowrite input populates the cache and fires the trigger", async () => {
+		const sid = "ses_todoInput_service-" + Date.now()
+		const { injected, store } = await replay({
+			sid,
+			mode: "service",
+			turns: [
+				{
+					text: "working on it",
+					pre: streamedTodowrite("call_1", [{ content: "from-deltas", status: "pending" }]),
+					waitFor: FIRE_1,
+				},
+			],
+			todos: [],
+		})
+		expect(injected[0]).toContain("from-deltas")
+		const record = store.get(`todos/${sid}`) as { todos?: Array<{ content?: string }> } | undefined
+		expect(record?.todos?.map((t) => t.content)).toContain("from-deltas")
+	})
+
+	test("input that fails to parse writes nothing; a later valid capture still works", async () => {
+		const sid = "ses_todoInput_broken-" + Date.now()
+		const { injected, store } = await replay({
+			sid,
+			mode: "service",
+			turns: [
+				{
+					text: "broken write",
+					pre: [
+						{ type: "session.tool.called", data: { id: "call_bad", tool: "todowrite" } },
+						{
+							type: "session.tool.input.started",
+							data: { assistantMessageID: "msg_a", callID: "call_bad", name: "todowrite" },
+						},
+						{
+							type: "session.tool.input.delta",
+							data: { assistantMessageID: "msg_a", callID: "call_bad", delta: '{"todos":[{"broken' },
+						},
+						{ type: "session.tool.success", data: { id: "call_bad" } },
+					],
+				},
+				{
+					text: "working on it",
+					pre: streamedTodowrite("call_good", [{ content: "fresh-list", status: "pending" }]),
+					waitFor: FIRE_1,
+				},
+			],
+			todos: [],
+		})
+		expect(injected.filter((t) => t.includes("fresh-list")).length).toBe(1)
+		expect(injected.some((t) => t.includes("broken"))).toBe(false)
+		const record = store.get(`todos/${sid}`) as { todos?: Array<{ content?: string }> } | undefined
+		expect(record?.todos?.map((t) => t.content)).toContain("fresh-list")
+		expect(record?.todos?.map((t) => t.content)).not.toContain("broken")
+	})
+
+	test("a failed todowrite drops its buffered input; a later call captures only its own list", async () => {
+		const sid = "ses_todoInput_failed-" + Date.now()
+		const { injected, store } = await replay({
+			sid,
+			mode: "service",
+			turns: [
+				{
+					text: "failed write",
+					pre: [
+						{ type: "session.tool.called", data: { id: "call_a", tool: "todowrite" } },
+						{
+							type: "session.tool.input.started",
+							data: { assistantMessageID: "msg_a", callID: "call_a", name: "todowrite" },
+						},
+						{
+							type: "session.tool.input.delta",
+							data: {
+								assistantMessageID: "msg_a",
+								callID: "call_a",
+								delta: JSON.stringify({ todos: [{ content: "stale-chunk", status: "pending" }] }),
+							},
+						},
+						{ type: "session.tool.failed", data: { id: "call_a" } },
+					],
+				},
+				{
+					text: "working on it",
+					pre: streamedTodowrite("call_b", [{ content: "fresh-list", status: "pending" }]),
+					waitFor: FIRE_1,
+				},
+			],
+			todos: [],
+		})
+		expect(injected.filter((t) => t.includes("fresh-list")).length).toBe(1)
+		expect(injected.some((t) => t.includes("stale-chunk"))).toBe(false)
+		const record = store.get(`todos/${sid}`) as { todos?: Array<{ content?: string }> } | undefined
+		expect(record?.todos?.map((t) => t.content)).toEqual(["fresh-list"])
+	})
+
+	test("event-surface instrumentation records observed payload keys and types once per event name", async () => {
+		const sid = "ses_todoInput_surface-" + Date.now()
+		const { store } = await replay({
+			sid,
+			mode: "service",
+			turns: [{ text: "idle turn" }],
+			todos: [],
+		})
+		const surfaceKey = [...store.keys()].find((k) => k.startsWith("event-surface/"))
+		expect(surfaceKey).toBeDefined()
+		const surface = store.get(surfaceKey!) as Record<string, { keys?: string[]; types?: Record<string, string> }>
+		expect(Object.keys(surface).length).toBeGreaterThanOrEqual(2)
+		const idleEntry = surface["session.idle"]
+		expect(idleEntry).toBeDefined()
+		expect(idleEntry.keys).toContain("sessionID")
+		expect(idleEntry.types?.sessionID).toBe("string")
+	})
+})
+
+// Host v2.6.6 schema (packages/schema/src/session-event.ts): session.tool.called
+// carries {sessionID, assistantMessageID, id, input: Record, executed, native?} —
+// the parsed input record — and the todowrite input is exactly {todos: [...]}.
+// The event may carry no tool-name field at all, so a capture gate on this
+// surface must be shape-based. This path matters when the input stream is
+// ephemeral and never delivered to plugins.
+describe("todo capture from session.tool.called input", () => {
+	const calledTodowrite = (callId: string, todos: unknown[]) => [
+		{
+			type: "session.tool.called",
+			data: { assistantMessageID: "msg_a", id: callId, input: { todos }, executed: true },
+		},
+		{ type: "session.tool.success", data: { id: callId } },
+	]
+
+	test("service mode: called input todos populate the cache without any input stream", async () => {
+		const sid = "ses_todoCalled_service-" + Date.now()
+		const { injected, store } = await replay({
+			sid,
+			mode: "service",
+			turns: [
+				{
+					text: "working on it",
+					pre: calledTodowrite("call_1", [{ content: "from-called", status: "pending" }]),
+					waitFor: FIRE_1,
+				},
+			],
+			todos: [],
+		})
+		expect(injected[0]).toContain("from-called")
+		const record = store.get(`todos/${sid}`) as { todos?: Array<{ content?: string }> } | undefined
+		expect(record?.todos?.map((t) => t.content)).toContain("from-called")
+	})
+})

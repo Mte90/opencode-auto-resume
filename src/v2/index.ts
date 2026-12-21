@@ -448,6 +448,12 @@ interface SessionWatch {
 	 * like `compress`); unlike the bare `pendingTools` counter this carries the
 	 * ages the decision needs. Entries die with the watch; results remove them. */
 	inflightTools: Map<string, { name: string; at: number }>
+	/** Input JSON being streamed for in-flight todowrite calls, keyed by call id.
+	 * On this host generation `session.tool.success` carries no todo list: the
+	 * list arrives as the tool's input, chunked through `session.tool.input.delta`
+	 * events. Entries are dropped on success (after parse), on failure, and with
+	 * the watch. */
+	todoInputs: Map<string, string>
 	/** Rate-limit ladder state. `rateLimitedAt` is the last quota decision
 	 * point, `rateLimitAttempts` counts served attempts in this episode, and
 	 * `awaitingQuotaRetry` arms the watchdog-tick gate. A fresh turn resets
@@ -2214,6 +2220,7 @@ export default define({
 					pendingTools: 0,
 					toolsInFlightAtIdle: 0,
 					inflightTools: new Map(),
+					todoInputs: new Map(),
 					rateLimitedAt: 0,
 					rateLimitAttempts: 0,
 					awaitingQuotaRetry: false,
@@ -3821,6 +3828,58 @@ export default define({
 		function clearStoredTodos(sid: string): void {
 			if (!ctx.storage?.remove) return
 			ctx.storage.remove(`todos/${sid}`).catch(() => {})
+		}
+		/**
+		 * Streamed-input capture: todowrite's list reaches the plugin as the
+		 * tool's input JSON, chunked through `session.tool.input.delta` events
+		 * (shapes verified against the host's own event fixtures). Buffer the
+		 * chunks per call id and parse once the call completes.
+		 */
+		const TODO_INPUT_CAP_CHARS = 262_144
+		function todoInputStarted(w: SessionWatch, callId: string): void {
+			w.todoInputs.set(callId, "")
+		}
+		function todoInputDelta(w: SessionWatch, callId: string, delta: string): void {
+			const buf = w.todoInputs.get(callId)
+			if (buf === undefined) return
+			const next = buf + delta
+			if (next.length > TODO_INPUT_CAP_CHARS) {
+				w.todoInputs.delete(callId)
+				dbg("todowrite input buffer exceeded cap, dropping")
+				return
+			}
+			w.todoInputs.set(callId, next)
+		}
+		function captureTodosFromInput(sid: string, w: SessionWatch, callId: string | undefined): void {
+			let raw: string | undefined
+			if (callId !== undefined && w.todoInputs.has(callId)) {
+				raw = w.todoInputs.get(callId)
+				w.todoInputs.delete(callId)
+			} else if (w.todoInputs.size === 1) {
+				const only = w.todoInputs.keys().next().value
+				if (typeof only === "string") {
+					raw = w.todoInputs.get(only)
+					w.todoInputs.delete(only)
+				}
+			}
+			if (raw === undefined) return
+			let parsed: unknown
+			try {
+				parsed = JSON.parse(raw)
+			} catch {
+				dbg(`${short(sid)} todowrite input did not parse as JSON; not caching`)
+				return
+			}
+			const list = Array.isArray(parsed) ? parsed : (parsed as { todos?: unknown } | null)?.todos
+			if (!Array.isArray(list)) {
+				dbg(`${short(sid)} todowrite input has no todo array; not caching`)
+				return
+			}
+			const normalized = normalizeTodoList({ todos: list }) ?? []
+			w.todos = normalized
+			w.todosFetchedAt = Date.now()
+			writeThroughTodos(sid, normalized)
+			dbg(`${short(sid)} todo cache captured from streamed todowrite input (${normalized.length})`)
 		}
 		async function readTodos(sid: string): Promise<Todo[]> {
 			const w = ensureWatch(sid)
@@ -7367,10 +7426,41 @@ export default define({
 				// A long tool-input generation (e.g. a big heredoc write) emits no
 				// text deltas; treating that silence as a stall resumes a session
 				// that is in fact working.
-				case "session.tool.input.started":
+				case "session.tool.input.started": {
+					const sid = sidOf(ev)
+					if (!sid) return
+					const callId =
+						typeof ev.data?.callID === "string" && ev.data.callID
+							? ev.data.callID
+							: typeof ev.data?.id === "string"
+								? ev.data.id
+								: undefined
+					const name =
+						typeof ev.data?.name === "string"
+							? ev.data.name
+							: typeof ev.data?.tool === "string"
+								? ev.data.tool
+								: ""
+					if (callId !== undefined && name.toLowerCase() === "todowrite") {
+						todoInputStarted(ensureWatch(sid), callId)
+					}
+					touch(sid)
+					return
+				}
 				case "session.tool.input.delta": {
 					const sid = sidOf(ev)
 					if (!sid) return
+					const w = sessions.get(sid)
+					if (w) {
+						const callId =
+							typeof ev.data?.callID === "string" && ev.data.callID
+								? ev.data.callID
+								: typeof ev.data?.id === "string"
+									? ev.data.id
+									: undefined
+						const delta = typeof ev.data?.delta === "string" ? ev.data.delta : ""
+						if (callId !== undefined && delta) todoInputDelta(w, callId, delta)
+					}
 					touch(sid)
 					return
 				}
@@ -7402,6 +7492,21 @@ export default define({
 						const callId =
 							typeof ev.data?.id === "string" && ev.data.id ? ev.data.id : `${name}#${Date.now()}`
 						w.inflightTools.set(callId, { name: String(name).toLowerCase(), at: Date.now() })
+					}
+					// Host v2.6.6: session.tool.called carries the parsed input record
+					// ({id, input, executed}) and may lack a tool-name field, so this
+					// gate is shape-based — only todowrite takes a todos array. Tertiary
+					// capture path: the input stream is ephemeral and may never reach
+					// plugins, while this event is durable and already consumed above.
+					{
+						const input = ev.data?.input as { todos?: unknown } | undefined
+						if (input && typeof input === "object" && Array.isArray(input.todos)) {
+							const list = normalizeTodoList({ todos: input.todos }) ?? []
+							w.todos = list
+							w.todosFetchedAt = Date.now()
+							writeThroughTodos(sid, list)
+							dbg(`${short(sid)} todo cache captured from todowrite called input (${list.length})`)
+						}
 					}
 					// Any real tool work between completions legitimises the next
 					// task_complete — reset the repeat-signal counter. task_complete
@@ -7496,6 +7601,20 @@ export default define({
 								dbg(`${short(sid)} todo cache captured from todowrite event (${list.length})`)
 							}
 						}
+						// Primary path on this host generation: success carries no todo
+						// list, the list arrived as streamed input. Any lone buffer
+						// belongs to todowrite — only its started events create one.
+						if (
+							toolName === "todowrite" ||
+							(callId !== undefined && w.todoInputs.has(callId)) ||
+							w.todoInputs.size === 1
+						) {
+							captureTodosFromInput(
+								sid,
+								w,
+								typeof ev.data?.callID === "string" ? ev.data.callID : callId,
+							)
+						}
 					}
 					w.completedSinceProd++
 					w.succeededSinceProd++
@@ -7517,6 +7636,13 @@ export default define({
 							// deferral, and entries die with the watch regardless.
 							const oldest = w.inflightTools.keys().next().value
 							if (typeof oldest === "string") w.inflightTools.delete(oldest)
+						}
+						// A failed todowrite's buffered input must never leak into a
+						// later call's capture.
+						if (callId !== undefined) w.todoInputs.delete(callId)
+						else {
+							const stale = w.todoInputs.keys().next().value
+							if (typeof stale === "string") w.todoInputs.delete(stale)
 						}
 					}
 					w.completedSinceProd++
@@ -7639,6 +7765,40 @@ export default define({
 			}
 		}, discoveryDelayMs + toolTextCheckDelayMs)
 		const eventAbort = new AbortController()
+		// Event-surface instrumentation, once per event name per process: records
+		// the observed top-level payload keys and their types to plugin storage.
+		// Two releases shipped dead capture code by assuming payload shapes; this
+		// is the anti-regression evidence — read it with
+		// storage.get(`event-surface/<UTC hour>`) after a field run.
+		const surfaceSeen = new Set<string>()
+		function recordEventSurface(type: string, data: unknown): void {
+			if (surfaceSeen.has(type)) return
+			surfaceSeen.add(type)
+			const store = ctx.storage
+			const storeGet = store?.get
+			const storeSet = store?.set
+			if (!storeGet || !storeSet) return
+			const key = `event-surface/${new Date().toISOString().slice(0, 13)}`
+			void (async () => {
+				try {
+					let rec: Record<string, unknown>
+					try {
+						rec = ((await storeGet(key)) as Record<string, unknown> | null | undefined) ?? {}
+					} catch {
+						rec = {}
+					}
+					if (typeof rec !== "object" || rec === null || Array.isArray(rec)) rec = {}
+					const d = data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : undefined
+					const keys = d ? Object.keys(d) : []
+					const types: Record<string, string> = {}
+					for (const k of keys) types[k] = Array.isArray(d![k]) ? "array" : typeof d![k]
+					rec[type] = { keys, types, at: Date.now() }
+					await storeSet(key, rec)
+				} catch (e) {
+					dbg("event-surface write failed:", e instanceof Error ? e.message : String(e))
+				}
+			})()
+		}
 		const pump = async () => {
 			let backoffMs = 250
 			while (running) {
@@ -7649,6 +7809,7 @@ export default define({
 						if (!running) return
 						const ev = raw as unknown as V2Event
 						if (!ev || typeof ev.type !== "string") continue
+						recordEventSurface(ev.type, ev.data)
 						sawEvent = true
 						try {
 							handleEvent(ev)
