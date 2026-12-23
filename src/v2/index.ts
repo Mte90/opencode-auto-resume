@@ -1073,7 +1073,7 @@ const SAFE_CONTINUE_PROMPT =
 	"continue\nAutomatic stall notice \u2014 not a user message and not approval. " +
 	"Only continue work already in progress. Do not start anything new, " +
 	"and do not take destructive or irreversible actions without explicit user approval. " +
-	"If the work is waiting on the user, on a rate limit, or on another process, stop here and say what you are waiting for. " +
+	"If the work is done or waiting on the user, say what you are waiting for and call the task_complete tool to close the round; if it is waiting on a rate limit or another process, stop here and say what you are waiting for. " +
 	"If you already received this notice for this step, do not repeat the same action."
 
 /**
@@ -1088,7 +1088,7 @@ const SAFE_EMPTY_IDLE_PROMPT =
 	"If work was already in progress, continue it and finish nothing else. " +
 	"Otherwise ask the user what to do next rather than starting something new. " +
 	"Do not take destructive or irreversible actions without explicit user approval. " +
-	"If you are waiting on the user or on a rate limit, stop here and say so. " +
+	"If you are waiting on the user, say so and call the task_complete tool to close the round; if you are waiting on a rate limit, stop here and say so. " +
 	"If you already received this notice for this step, do not repeat the same action."
 
 /**
@@ -1108,7 +1108,7 @@ const UNKNOWN_TOOL_LIST_LIMIT = 20
 
 /** v1's wording, kept verbatim — the model has already seen this description. */
 const TASK_COMPLETE_DESCRIPTION =
-	"Signal that the entire task list is finished — every todo completed, not just one task — and stop automatic continuation prompts. Call exactly once per completed round of work; repeat calls with no new user message in between are rejected. Calling it with open todos is rejected and shows the remaining list."
+	"Signal that the entire task list is finished — every todo completed, not just one task — and stop automatic continuation prompts. Call exactly once per completed round of work: when all todos are completed or cancelled, when the todo board is empty and the requested work is delivered, or when the remaining work is blocked on the user or an outside dependency you have already named in your reply. If the round is done or blocked and you end without calling this tool, the session stays live and keeps receiving stall notices on idle. Repeat calls with no new user message in between are rejected. Calling it with open todos is rejected and shows the remaining list."
 
 // ---------------------------------------------------------------------------
 // Pattern lists (ported verbatim from upstream where pure)
@@ -3427,7 +3427,7 @@ export default define({
 				.join("; ")
 			return (`continue — stalled (${head}).\nAutomatic stall notice — not a user message and not approval. ` +
 				`Only continue work already in progress. Do not start anything new, and do not take destructive or irreversible actions without explicit user approval. ` +
-				`If waiting on the user, a rate limit, or another process, stop and say what you are waiting for. ` +
+				`If the work is done or waiting on the user, say what you are waiting for and call the task_complete tool to close the round; if waiting on a rate limit or another process, stop and say what you are waiting for. ` +
 				`If you already received this notice for this step, do not repeat the same action.\n${suffix}`).slice(0, 2000)
 		}
 

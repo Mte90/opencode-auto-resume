@@ -3309,7 +3309,7 @@ export const AutoResumePlugin: Plugin = async (ctx, options) => {
     // -----------------------------------------------------------------------
 
     const taskCompleteTool = tool({
-        description: "Signal that the entire task list is finished — every todo completed, not just one task — and stop automatic continuation prompts. Call exactly once per completed round of work; repeat calls with no new user message in between are rejected. Calling it with open todos is rejected and shows the remaining list.",
+        description: "Signal that the entire task list is finished — every todo completed, not just one task — and stop automatic continuation prompts. Call exactly once per completed round of work: when all todos are completed or cancelled, when the todo board is empty and the requested work is delivered, or when the remaining work is blocked on the user or an outside dependency you have already named in your reply. If the round is done or blocked and you end without calling this tool, the session stays live and keeps receiving stall notices on idle. Repeat calls with no new user message in between are rejected. Calling it with open todos is rejected and shows the remaining list.",
         args: {},
         execute: async (_args, ctx) => {
             const w = sessions.get(ctx.sessionID)

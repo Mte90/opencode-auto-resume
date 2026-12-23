@@ -35,7 +35,7 @@ const SAFE_CONTINUE_PROMPT_TEXT =
   "continue\nAutomatic stall notice \u2014 not a user message and not approval. " +
   "Only continue work already in progress. Do not start anything new, " +
   "and do not take destructive or irreversible actions without explicit user approval. " +
-  "If the work is waiting on the user, on a rate limit, or on another process, stop here and say what you are waiting for. " +
+  "If the work is done or waiting on the user, say what you are waiting for and call the task_complete tool to close the round; if it is waiting on a rate limit or another process, stop here and say what you are waiting for. " +
   "If you already received this notice for this step, do not repeat the same action."
 // Mirrors the v2 stall builder (src/v2/index.ts:3338).
 const STALL_BUILDER_TEXT =
