@@ -188,13 +188,13 @@ describe("shared.ts exports", () => {
 			expect(shared.DEFAULT_SILENT_DEAD_STREAM_MIN_TOKENS).toBe(200)
 		})
 
-		test("buildOpenTodosReminder asks to verify and prune the list", () => {
+		test("buildOpenTodosReminder demands observable work, not a verification", () => {
 			const text = shared.buildOpenTodosReminder([
 				{ content: "A", status: "pending", priority: "high" },
 			] as any)
-			expect(text).toContain("verify that each task above is still valid")
-			expect(text).toContain("remove any task that is already done, outdated, or no longer needed")
-			expect(text).toContain("If the project keeps tasks in a tracking file, check it and update it to match the list")
+			expect(text).toContain("Continue the work now: start the first actionable task")
+			expect(text).toContain("A reply that only re-states the list or claims the tasks are unchanged is not a valid response")
+			expect(text).toContain("name each blocker in one line")
 		})
 
 		test("OWN_PROMPT_SHAPES still matches the todo reminder first line", () => {
