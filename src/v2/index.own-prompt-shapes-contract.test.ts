@@ -49,6 +49,16 @@ const UNKNOWN_TOOL_TEXT =
 // Mirrors SUBAGENT_RECOVERY_PROMPT (src/v2/index.ts:792, src/index.ts:1349).
 const SUBAGENT_RECOVERY_TEXT =
   "It looks like you may have stalled or timed out. Please retry the last operation or continue with the task."
+// Mirrors SAFE_EMPTY_IDLE_PROMPT (src/v2/index.ts:1096) — the empty-idle nudge
+// text. Before the shape existed, a second plugin instance treated it as a
+// genuine user message and reset the stall counters.
+const SAFE_EMPTY_IDLE_PROMPT_TEXT =
+  "continue\nAutomatic idle notice \u2014 not a user message and not approval. " +
+  "If work was already in progress, continue it and finish nothing else. " +
+  "Otherwise ask the user what to do next rather than starting something new. " +
+  "Do not take destructive or irreversible actions without explicit user approval. " +
+  "If you are waiting on the user or on a rate limit, stop here and say so. " +
+  "If you already received this notice for this step, do not repeat the same action."
 
 const OPEN_TODOS: Todo[] = [
   { content: "Fix the login bug", status: "pending", priority: "high" },
@@ -78,6 +88,7 @@ const POSITIVES: Array<{ shape: number; text: string; source: string }> = [
   { shape: 12, text: TASK_COMPLETE_BLOCK_PREFIX, source: "TASK_COMPLETE_BLOCK_PREFIX (shared)" },
   { shape: 13, text: DONE_WITHOUT_WORK_PROMPT, source: "DONE_WITHOUT_WORK_PROMPT (shared)" },
   { shape: 14, text: DONE_WITHOUT_DETAILS_PROMPT, source: "DONE_WITHOUT_DETAILS_PROMPT (shared)" },
+  { shape: 15, text: SAFE_EMPTY_IDLE_PROMPT_TEXT, source: "SAFE_EMPTY_IDLE_PROMPT (src/v2/index.ts:1096)" },
 ]
 
 // Negative cases: plausible genuine user messages that resemble a shape's
@@ -115,6 +126,8 @@ const NEGATIVES: Array<{ shape: number; text: string }> = [
   { shape: 13, text: "I need you to verify the work more carefully before marking it done." },
   { shape: 14, text: "Your last response claimed the task is complete, but it contained no work description." },
   { shape: 14, text: "Your last response said the task is complete but had no work description." },
+  { shape: 15, text: "continue\nAutomatic backup check, please run it when you can." },
+  { shape: 15, text: "continue" },
 ]
 
 describe("OWN_PROMPT_SHAPES contract", () => {

@@ -118,6 +118,10 @@ export const OWN_PROMPT_SHAPES: RegExp[] = [
 	/^You are NOT done\. You called task_complete but you still have open todos\./,
 	/^I need you to verify more carefully that you have actually completed/,
 	/^Your last response claimed the task is complete but contained no work description/,
+	// SAFE_EMPTY_IDLE_PROMPT (src/v2/index.ts:1096) is injected by the
+	// empty-idle nudge; without this shape another plugin instance treated
+	// it as a genuine user message and reset the stall counters.
+	/^continue\s*\nAutomatic idle notice/,
 ]
 
 export const DONE_CLAIM_PATTERNS = [
