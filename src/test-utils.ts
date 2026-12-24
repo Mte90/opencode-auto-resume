@@ -163,9 +163,7 @@ export function buildOpenTodosReminder(todos: Todo[]): string {
     if (open.length === 0) return "continue"
     const list = open.map((t, i) => `${i + 1}. [${t.status}] ${t.content}`).join("\n")
     const plural = open.length > 1 ? "s" : ""
-    const taskWord = open.length > 1 ? "tasks" : "task"
-    const thisWord = open.length > 1 ? "these" : "this"
-    return `You have ${open.length} unfinished task${plural}:\n${list}\n\nBefore continuing, verify that each task above is still valid — update the list and remove any task that is already done, outdated, or no longer needed. If the project keeps tasks in a tracking file, check it and update it to match the list.\n\nPlease continue working on ${thisWord} ${taskWord}.`
+    return `You have ${open.length} unfinished task${plural}:\n${list}\n\nContinue the work now: start the first actionable task — dispatch a lane, run a command, or make the edit. A reply that only re-states the list or claims the tasks are unchanged is not a valid response. If every open task is genuinely blocked, name each blocker in one line; otherwise, begin.`
 }
 
 export function containsDoneClaimPattern(text: string, patterns: RegExp[] = DONE_CLAIM_PATTERNS): boolean {

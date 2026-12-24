@@ -361,6 +361,16 @@ interface SessionWatch {
 	todoNudgeAttempts: number
 	/** Idle open-todos reminders (text-agnostic idle trigger). Must NOT be reset in markBusy: the open list is the same stale information each turn, and markBusy runs on the busy transition the nudge itself caused — resetting there loops forever. Re-arms only on a genuine inbound user message. */
 	idleTodoNudgeAttempts: number
+	/** Escalation counter for ack-only replies to an idle-open-todos nudge
+	 * (zero tool parts, short text, no blocker line). Separate from
+	 * idleTodoNudgeAttempts: an ack consumes escalation budget, never the
+	 * productive one, so a session that later works still has its full nudge
+	 * budget. Re-arms only on a genuine inbound user message. */
+	ackAttempts: number
+	/** True between a delivered idle-open-todos nudge and the classification of
+	 * the recipient's next turn. Cleared by a tool-bearing turn (work started),
+	 * a blocker-shaped reply, or a genuine user message. */
+	awaitingIdleTodoAck: boolean
 	intentNudgeAttempts: number
 	/** Set when the model's own completion signal was seen (a trailing 🎉).
 	 * Latches so a finished session stops being nudged. */
@@ -1109,6 +1119,65 @@ const UNKNOWN_TOOL_LIST_LIMIT = 20
 /** v1's wording, kept verbatim — the model has already seen this description. */
 const TASK_COMPLETE_DESCRIPTION =
 	"Signal that the entire task list is finished — every todo completed, not just one task — and stop automatic continuation prompts. Call exactly once per completed round of work: when all todos are completed or cancelled, when the todo board is empty and the requested work is delivered, or when the remaining work is blocked on the user or an outside dependency you have already named in your reply. If the round is done or blocked and you end without calling this tool, the session stays live and keeps receiving stall notices on idle. Repeat calls with no new user message in between are rejected. Calling it with open todos is rejected and shows the remaining list."
+
+/** Cap for the ack-only escalation ladder: after this many escalated re-nudges
+ * the idle-open-todos trigger stays silent for the rest of the episode
+ * (re-armed only by a genuine inbound user message). */
+const MAX_ACK_ATTEMPTS = 2
+
+/** Escalated re-nudge body for a turn that answered an idle-open-todos nudge
+ * without starting any work. The task-list head is prepended by the caller. */
+const ESCALATED_IDLE_TODO_PROMPT =
+	"You were nudged about these unfinished tasks and replied without starting any work. Begin the first actionable task now, or name each blocker in one line."
+
+/** Blocker-signal tokens for the ack-only classifier. English-only by design:
+ * the classifier's shape gates (zero tool parts, short text) carry the load,
+ * and a short Italian blocker reply that slips through costs one escalated
+ * round, bounded by MAX_ACK_ATTEMPTS — the plugin cannot judge truth. */
+const BLOCKER_SIGNAL_PATTERNS: RegExp[] = [
+	/\bblock(ed|er|ing)?\b/i,
+	/\bwait(ing)?\b/i,
+	/\bstuck\b/i,
+	/\bdepend(s|ed|ing)?\s+on\b/i,
+	/\bpending\b/i,
+	/\bawait(ing)?\b/i,
+	/\bmissing\b/i,
+]
+
+/** True when any line of the text names a blocker (English tokens only). */
+function containsBlockerSignal(text: string): boolean {
+	return BLOCKER_SIGNAL_PATTERNS.some((re) => re.test(text))
+}
+
+/** Shape-based ack-only classification of the newest assistant turn: zero
+ * tool-call parts AND short text AND no blocker-naming line. Never
+ * phrase-based — the author's models answer in Italian and English
+ * ack-phrase lists would never fire on his box (Dec 24: "I task invariati."
+ * twice, zero tool parts, no work). Reasoning joins the blocker check but not
+ * the word count: the visible reply is the substance. */
+function isAckOnlyTurn(messages: unknown[]): boolean {
+	let newest: { content?: Array<{ type?: string; text?: string }> } | undefined
+	let newestAt = -1
+	for (const m of messages as Array<unknown>) {
+		if (msgRole(m) !== "assistant") continue
+		const at = msgAt(m)
+		if (at >= newestAt) {
+			newestAt = at
+			newest = m as { content?: Array<{ type?: string; text?: string }> }
+		}
+	}
+	if (!newest || !Array.isArray(newest.content)) return false
+	let words = 0
+	for (const part of newest.content) {
+		const t = part?.type ?? ""
+		if (t === "tool_use" || t === "tool" || t === "tool_call" || t.startsWith("tool")) return false
+		if (t !== "text" && t !== "reasoning") continue
+		if (typeof part?.text !== "string") continue
+		if (containsBlockerSignal(part.text)) return false
+		if (t === "text") words += part.text.trim().split(/\s+/).filter(Boolean).length
+	}
+	return words > 0 && words <= 40
+}
 
 // ---------------------------------------------------------------------------
 // Pattern lists (ported verbatim from upstream where pure)
@@ -2197,6 +2266,8 @@ export default define({
 					doneClaimOpenTodosAttempts: 0,
 					todoNudgeAttempts: 0,
 					idleTodoNudgeAttempts: 0,
+				ackAttempts: 0,
+				awaitingIdleTodoAck: false,
 					intentNudgeAttempts: 0,
 					completionSignaled: false,
 					completionSignaledAt: 0,
@@ -4001,7 +4072,7 @@ export default define({
 			sid: string,
 			kind: string,
 			prompt: string,
-			budgetKey: "toolTextAttempts" | "doneClaimAttempts" | "doneClaimOpenTodosAttempts" | "todoNudgeAttempts" | "idleTodoNudgeAttempts" | "intentNudgeAttempts" | "stuckToolAttempts",
+			budgetKey: "toolTextAttempts" | "doneClaimAttempts" | "doneClaimOpenTodosAttempts" | "todoNudgeAttempts" | "idleTodoNudgeAttempts" | "ackAttempts" | "intentNudgeAttempts" | "stuckToolAttempts",
 		) {
 			const w = ensureWatch(sid)
 			if (w.recovering || w.userCancelled || w.permissionPending) return
@@ -4065,6 +4136,7 @@ export default define({
 			} else {
 				dbg(`${short(sid)} ${kind} nudge not delivered — attempt ${attemptNum} not counted`)
 			}
+			return ok
 		}
 
 		// ---------------------------------------------------------------------
@@ -4423,6 +4495,10 @@ export default define({
 				dbg(`${short(sid)} self-abort in flight — refusing empty-idle nudge`)
 				return false
 			}
+			if (await parentWaitingOnSubagents(sid, new Set(await getActiveSessions()))) {
+				dbg(`${short(sid)} empty-idle nudge suppressed: waiting on busy subagents`)
+				return false
+			}
 			// Same loop guard as recover(): our continue counts toward the
 			// shared window, and past the max the answer is escalation, not
 			// another prompt.
@@ -4710,6 +4786,14 @@ export default define({
 			// The idle-open-todos budget rides the same re-arm point: a genuine new
 			// user message is a new episode, so the reminder may name the list again.
 			w.idleTodoNudgeAttempts = 0
+			// The ack-escalation ladder rides the same re-arm point: a genuine
+			// user message starts a new episode, so the ladder and its pending
+			// ack classification start over.
+			if (w.ackAttempts > 0) {
+				dbg(`${short(sid)} new user message — re-arming the ack escalation ladder`)
+			}
+			w.ackAttempts = 0
+			w.awaitingIdleTodoAck = false
 			// A genuine new user message hands the session back: clear a
 			// user-interrupt stand-down (ses_eeb02d4b, 2026-10-07 — the latch
 			// otherwise holds until session cleanup and even an explicit
@@ -5552,10 +5636,18 @@ export default define({
 				return
 			}
 			if (containsReadyToContinuePattern(text, readyToContinuePatterns)) {
+				if (await parentWaitingOnSubagents(sid, new Set(await getActiveSessions()))) {
+					dbg(`${short(sid)} ready-to-continue nudge suppressed: waiting on busy subagents`)
+					return
+				}
 				await targetedRecovery(sid, "ready-to-continue", opts.continuePrompt ?? SAFE_CONTINUE_PROMPT, "intentNudgeAttempts")
 				return
 			}
 			if (resumeOnActionIntent && containsActionIntent(text)) {
+				if (await parentWaitingOnSubagents(sid, new Set(await getActiveSessions()))) {
+					dbg(`${short(sid)} action-intent nudge suppressed: waiting on busy subagents`)
+					return
+				}
 				await targetedRecovery(sid, "action-intent", opts.actionIntentPrompt ?? opts.continuePrompt ?? SAFE_CONTINUE_PROMPT, "intentNudgeAttempts")
 				return
 			}
@@ -5577,6 +5669,10 @@ export default define({
 					return
 				}
 				if (open.length > 0) {
+					if (await parentWaitingOnSubagents(sid, new Set(await getActiveSessions()))) {
+						dbg(`${short(sid)} stop-open-todos nudge suppressed: waiting on busy subagents`)
+						return
+					}
 					await targetedRecovery(sid, "stop-open-todos", buildOpenTodosReminder(open), "todoNudgeAttempts")
 					return
 				}
@@ -5597,6 +5693,10 @@ export default define({
 				// one that says work is still listed.
 				const open = getOpenTodos(await readTodos(sid))
 				if (open.length > 0) {
+					if (await parentWaitingOnSubagents(sid, new Set(await getActiveSessions()))) {
+						dbg(`${short(sid)} done-claim-open-todos nudge suppressed: waiting on busy subagents`)
+						return
+					}
 					await targetedRecovery(sid, "done-claim-open-todos", doneWithoutWorkPrompt, "doneClaimOpenTodosAttempts")
 					return
 				}
@@ -5630,7 +5730,31 @@ export default define({
 						dbg(`${short(sid)} idle-open-todos nudge suppressed: ${w.pendingTools + w.inflightTools.size} tool call(s) in flight`)
 						return
 					}
-					await targetedRecovery(sid, "idle-open-todos", buildOpenTodosReminder(open), "idleTodoNudgeAttempts")
+					if (await parentWaitingOnSubagents(sid, new Set(await getActiveSessions()))) {
+						dbg(`${short(sid)} idle-open-todos nudge suppressed: waiting on busy subagents`)
+						return
+					}
+					// Ack-only escalation: the reply to a delivered nudge that started no
+					// work (zero tool parts, short text, no blocker line) escalates on its
+					// own budget and never burns the productive one.
+					if (w.awaitingIdleTodoAck && isAckOnlyTurn(messages)) {
+						w.awaitingIdleTodoAck = false
+						if (w.ackAttempts >= MAX_ACK_ATTEMPTS) {
+							dbg(`${short(sid)} idle-open-todos: ack escalation cap exhausted — silent for this episode`)
+							return
+						}
+						const escalated = buildOpenTodosReminder(open) + "\n\n" + ESCALATED_IDLE_TODO_PROMPT
+						const delivered = await targetedRecovery(sid, "idle-open-todos-ack", escalated, "ackAttempts")
+						if (delivered) w.awaitingIdleTodoAck = true
+						return
+					}
+					w.awaitingIdleTodoAck = false
+					if (w.ackAttempts >= MAX_ACK_ATTEMPTS) {
+						dbg(`${short(sid)} idle-open-todos: ack escalation cap exhausted — silent for this episode`)
+						return
+					}
+					const delivered = await targetedRecovery(sid, "idle-open-todos", buildOpenTodosReminder(open), "idleTodoNudgeAttempts")
+					if (delivered) w.awaitingIdleTodoAck = true
 				}
 			}
 			// A full context window is a separate failure mode from a stalled one: the
