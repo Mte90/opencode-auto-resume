@@ -746,6 +746,13 @@ const LONG_RUNNING_TOOLS = ["shell"]
  * Nudges on exact 3-min boundaries all show the same display minute.
  * Seeded by session ID for deterministic behavior across reloads and tests. */
 const STALL_JITTER_MS = 60_000
+// Hard cap on the fused stall-detection interval. Without this the episode
+// fuse backoff ((chunk+grace) x up to 8) reached 88min for local-model
+// sessions (660s x 8) and a dead generation sat silent, unlogged, for an
+// hour (2026-12-18 incident). 900s stays well past worst legit prefill
+// silence (~180k tok at ~1300 tok/s ~= 140s) with margin, while bounding
+// worst-case detection to ~15min + jitter + tick cadence.
+const SILENCE_CEILING_MS = 900_000
 /** Providers known to be local (run on user's hardware). */
 const LOCAL_PROVIDERS = new Set([
 	"llama-server",
@@ -6368,8 +6375,9 @@ export default define({
 					// its own clearing path. Skipped otherwise.
 					if (w.status === "busy" && w.userCancelled) {
 						noteInboundUserMessage(sid, w, await loadMessages(sid))
-						if (w.userCancelled) continue
-					} else if (w.status === "idle" && !w.userCancelled) {
+					}
+					if (w.status === "busy" && w.userCancelled) continue
+					if (w.status === "idle" && !w.userCancelled) {
 						// Already-parked sessions emit no further events, so the
 						// event-driven idle pass never revisits them. Sweep here,
 						// throttled to ~one history read per stall window: a
@@ -6427,7 +6435,7 @@ export default define({
 									const profileGracePeriodMs = profile.gracePeriodMs
 									const silence = now - w.lastActivityAt
 									const fuseMult = Math.min(8, 2 ** Math.max(0, w.episodeRefires))
-									const baseInterval = (profileChunkTimeoutMs + profileGracePeriodMs) * fuseMult
+									const baseInterval = Math.min(SILENCE_CEILING_MS, (profileChunkTimeoutMs + profileGracePeriodMs) * fuseMult)
 									// Per-session jitter so nudges don't land on exact minute boundaries
 									// (causes UI minute-rounding to show multiple nudges at same time).
 									// Only applied when base interval > 60s — short intervals need
@@ -6438,6 +6446,8 @@ export default define({
 									if (silence >= baseInterval + jitter) {
 										if (quotaGuard(sid, w, history)) continue
 										await recover(sid, `no activity for ${Math.ceil(silence / 1000)}s`)
+									} else {
+										dbg(`${short(sid)} idle-silent ${Math.ceil(silence / 1000)}s < fused threshold ${Math.ceil((baseInterval + jitter) / 1000)}s (fuse x${fuseMult}) — waiting`)
 									}
 								}
 							}
@@ -6551,7 +6561,7 @@ export default define({
 				// nagging on a fixed 3-minute clock (ses_ed975114).
 				// Genuine user input resets episodeRefires to 0.
 				const fuseMult = Math.min(8, 2 ** Math.max(0, w.episodeRefires))
-				const baseInterval = (profileChunkTimeoutMs + profileGracePeriodMs) * fuseMult
+				const baseInterval = Math.min(SILENCE_CEILING_MS, (profileChunkTimeoutMs + profileGracePeriodMs) * fuseMult)
 				// Per-session jitter so nudges don't land on exact minute boundaries
 				// (causes UI minute-rounding to show multiple nudges at same time).
 				// Only applied when base interval > 60s — short intervals need
@@ -6559,7 +6569,10 @@ export default define({
 				const jitter = baseInterval > 60_000
 					? Math.floor(Math.random() * STALL_JITTER_MS * 2) - STALL_JITTER_MS
 					: 0
-				if (silence < baseInterval + jitter) continue
+				if (silence < baseInterval + jitter) {
+					dbg(`${short(sid)} busy-silent ${Math.ceil(silence / 1000)}s < fused threshold ${Math.ceil((baseInterval + jitter) / 1000)}s (fuse x${fuseMult}) — waiting`)
+					continue
+				}
 				// A quiet turn that already declared completion, but no idle
 				// inspection ever latched it: no session.idle event arrived, or a
 				// take-over landed mid-silence. Judge the tail from history
